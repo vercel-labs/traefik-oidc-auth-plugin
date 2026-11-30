@@ -2,7 +2,6 @@ package traefik_oidc_auth_plugin
 
 import (
 	"context"
-	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,7 +23,7 @@ const (
 var ErrRefreshTooSoon = errors.New("last refresh was too soon")
 
 type JWKSCache interface {
-	GetPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error)
+	GetPublicKey(ctx context.Context, kid string) (*VerificationKey, error)
 	Refresh(ctx context.Context) error
 }
 
@@ -33,7 +32,7 @@ type jwksCache struct {
 	client   *http.Client
 	endpoint string
 
-	cache       map[string]*rsa.PublicKey
+	cache       map[string]*VerificationKey
 	mu          sync.RWMutex
 	lastRefresh time.Time
 	refreshMu   sync.Mutex
@@ -41,7 +40,7 @@ type jwksCache struct {
 	refreshCh   chan struct{}
 }
 
-func (c *jwksCache) GetPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (c *jwksCache) GetPublicKey(ctx context.Context, kid string) (*VerificationKey, error) {
 	if kid == "" {
 		return nil, errors.New("kid is empty")
 	}
@@ -137,7 +136,7 @@ func (c *jwksCache) doRefresh(ctx context.Context) error {
 }
 
 // fetchJWKS fetches the JWKS from the configured endpoint
-func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, error) {
+func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*VerificationKey, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.endpoint, nil)
@@ -162,32 +161,29 @@ func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*rsa.PublicKey, e
 		return nil, fmt.Errorf("failed to decode JWKS: %w", err)
 	}
 
-	keys := make(map[string]*rsa.PublicKey, len(jwks.Keys))
+	keys := make(map[string]*VerificationKey, len(jwks.Keys))
 	for _, k := range jwks.Keys {
 		if k.Kid == "" {
 			c.log.Warn("Skipping key without kid")
 			continue
 		}
-		if k.Kty != "RSA" {
-			c.log.Warn("Skipping key with kty not 'RSA'", slog.String("kid", k.Kid), slog.String("kty", k.Kty))
-			continue
-		}
-		if k.Alg != "RS256" {
-			c.log.Warn("Skipping key with alg not 'RS256'", slog.String("kid", k.Kid), slog.String("alg", k.Alg))
-			continue
-		}
-		if k.Use != "sig" {
+		if k.Use != "" && k.Use != "sig" {
 			c.log.Warn("Skipping key with use not 'sig'", slog.String("kid", k.Kid), slog.String("use", k.Use))
 			continue
 		}
 
-		pk, err := k.ToRSAPublicKey()
+		vk, err := k.ToVerificationKey()
 		if err != nil {
-			c.log.Warn("Error parsing public key: skipping it", slog.String("kid", k.Kid), slog.Any("error", err))
+			c.log.Warn("Skipping unsupported or invalid public key",
+				slog.String("kid", k.Kid),
+				slog.String("kty", k.Kty),
+				slog.String("alg", k.Alg),
+				slog.Any("error", err),
+			)
 			continue
 		}
 
-		keys[k.Kid] = pk
+		keys[k.Kid] = vk
 	}
 
 	return keys, nil
