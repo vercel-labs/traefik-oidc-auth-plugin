@@ -28,8 +28,8 @@ const (
 	algEdDSA = "EdDSA"
 )
 
-// allowedSigningMethods lists all asymmetric JWS signing algorithms accepted by the plugin.
-// Symmetric (HS*) and unsecured ("none") algorithms are intentionally excluded.
+// allowedSigningMethods lists all asymmetric JWS signing algorithms accepted by the plugin
+// Symmetric (HS*) and unsecured ("none") algorithms are intentionally excluded
 var allowedSigningMethods = []string{
 	algRS256,
 	algRS384,
@@ -68,13 +68,13 @@ func isRSASigningAlg(alg string) bool {
 	}
 }
 
-// VerificationKey holds a parsed asymmetric public key and any algorithm constraint from its JWK.
+// VerificationKey holds a parsed asymmetric public key and any algorithm constraint from its JWK
 type VerificationKey struct {
 	PublicKey crypto.PublicKey
 	Alg       string
 }
 
-// AllowsAlg reports whether this key can be used to verify a JWT signed with alg.
+// AllowsAlg reports whether this key can be used to verify a JWT signed with alg
 func (vk *VerificationKey) AllowsAlg(alg string) bool {
 	if vk == nil || vk.PublicKey == nil || !isAllowedSigningAlg(alg) {
 		return false
@@ -111,18 +111,17 @@ type JWK struct {
 	Use string `json:"use"`
 	Alg string `json:"alg"`
 
-	// RSA key parameters (RFC 7518 Section 6.3)
+	// RSA key parameters
 	N string `json:"n,omitempty"`
 	E string `json:"e,omitempty"`
 
-	// EC and OKP key parameters (RFC 7518 Section 6.2, RFC 8037 Section 2)
+	// EC and OKP key parameters
 	Crv string `json:"crv,omitempty"`
 	X   string `json:"x,omitempty"`
 	Y   string `json:"y,omitempty"`
 }
 
-// ToVerificationKey parses a JWK into an asymmetric VerificationKey.
-// Symmetric keys (such as "oct" / HS*) and "none" are rejected.
+// ToVerificationKey parses a JWK into an asymmetric VerificationKey
 func (jwk JWK) ToVerificationKey() (*VerificationKey, error) {
 	if jwk.Alg != "" && !isAllowedSigningAlg(jwk.Alg) {
 		return nil, fmt.Errorf("disallowed or unsupported JWK algorithm %q", jwk.Alg)
@@ -173,7 +172,7 @@ func (jwk JWK) ToVerificationKey() (*VerificationKey, error) {
 	}
 }
 
-// ToRSAPublicKey converts an RSA JWK to an *rsa.PublicKey.
+// ToRSAPublicKey converts an RSA JWK to an *rsa.PublicKey
 func (jwk JWK) ToRSAPublicKey() (*rsa.PublicKey, error) {
 	if jwk.N == "" || jwk.E == "" {
 		return nil, errors.New("missing RSA modulus or exponent")
@@ -251,7 +250,7 @@ func (jwk JWK) toECDSAPublicKey() (*ecdsa.PublicKey, string, error) {
 		return nil, "", fmt.Errorf("invalid EC y coordinate length: got %d, want %d", len(yBytes), coordSize)
 	}
 
-	// Validate that (X, Y) is a valid uncompressed point on the curve.
+	// Validate that (X, Y) is a valid uncompressed point on the curve
 	uncompressed := make([]byte, 1+2*coordSize)
 	uncompressed[0] = 0x04
 	copy(uncompressed[1:1+coordSize], xBytes)
