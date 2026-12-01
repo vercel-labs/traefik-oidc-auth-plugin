@@ -79,7 +79,7 @@ services:
 ## Configuration Parameters
 
 | Parameter | Required | Default | Description |
-|-----------|----------|---------|-------------|
+| --- | --- | --- | --- |
 | `issuer` | - | `https://oidc.vercel.com/{teamSlug}` | JWT issuer URL. Use `https://oidc.vercel.com` (or the alias `global`) for global, or `https://oidc.vercel.com/{teamSlug}` (or the alias `team`) for team-specific. Defaults to the team issuer |
 | `teamSlug` | ✓ | - | Your Vercel team slug |
 | `projectName` | ✓ | - | The name of your Vercel project. Supports the matching patterns below |
@@ -101,7 +101,7 @@ Using a custom audience is **recommended for security reasons**: it prevents tok
 `projectName` and `environment` are exact matches by default, but they also support simple matching patterns:
 
 | Pattern | Behavior | Example |
-|---------|----------|---------|
+| --- | --- | --- |
 | `*` | Matches any project or environment | `environment: "*"` |
 | `foo*` | Matches values that start with `foo` | `projectName: "docs-*"` |
 | <code>foo&#124;bar</code> | Matches either `foo` or `bar` | <code>environment: "production&#124;preview"</code> |
