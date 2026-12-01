@@ -155,3 +155,20 @@ You can then start Traefik and the "whoami" service with:
 Try invoking [`http://whoami.localhost`](http://whoami.localhost) to see the authorization middleware in effect.
 
 Logs are saved in the `scratch/logs` folder.
+
+## Automated E2E tests and CI
+
+`test/e2e.sh` runs an automated end-to-end test suite against a local Traefik instance in `localPlugins` mode and a `traefik/whoami` backend.
+
+To obtain a real Vercel OIDC token in GitHub Actions:
+
+1. `test/token-app` is deployed to Vercel under `vercel-labs/traefik-oidc-auth-token-app` (`https://traefik-oidc-auth-token-app.labs.vercel.dev`). Its `GET /token` route calls `getVercelOidcToken` and returns the raw JWT.
+2. Deployment Protection on `traefik-oidc-auth-token-app` is configured with GitHub Actions (`https://token.actions.githubusercontent.com`) as a Trusted Source scoped to `vercel-labs/traefik-oidc-auth-plugin` and audience `traefik-oidc-auth-token-app`.
+3. In `.github/workflows/ci.yaml`, the `e2e` job mints a GitHub Actions OIDC token, passes it in the `x-vercel-trusted-oidc-idp-token` header to `GET /token` to retrieve a Vercel OIDC token, and runs `./test/e2e.sh` against the local Traefik process.
+
+To run the E2E suite locally with a token:
+
+```sh
+VERCEL_OIDC_TOKEN="<your-vercel-oidc-token>" ./test/e2e.sh
+```
+

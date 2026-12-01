@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -v -race ./...
+
+  e2e:
+    name: E2E with Traefik & Vercel OIDC
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TOKEN_APP_URL: https://traefik-oidc-auth-token-app.labs.vercel.dev
+      VERCEL_TEAM_SLUG: vercel-labs
+      VERCEL_PROJECT_NAME: traefik-oidc-auth-token-app
+      VERCEL_ENVIRONMENT: production
+      VERCEL_AUDIENCE: traefik-vercel-auth:ci
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Mint GitHub Actions OIDC token
+        id: gh-oidc
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const token = await core.getIDToken('traefik-oidc-auth-token-app');
+            core.setSecret(token);
+            core.setOutput('token', token);
+
+      - name: Fetch Vercel OIDC token and run Traefik E2E tests
+        env:
+          GH_OIDC_TOKEN: ${{ steps.gh-oidc.outputs.token }}
+        run: |
+          set -euo pipefail
+          VERCEL_OIDC_TOKEN="$(curl -sSf "${TOKEN_APP_URL}/token?audience=${VERCEL_AUDIENCE}" -H "x-vercel-trusted-oidc-idp-token: ${GH_OIDC_TOKEN}")"
+
+          if [[ -z "${VERCEL_OIDC_TOKEN}" ]]; then
+            echo "Error: received empty Vercel OIDC token from ${TOKEN_APP_URL}" >&2
+            exit 1
+          fi
+
+          echo "::add-mask::${VERCEL_OIDC_TOKEN}"
+          export VERCEL_OIDC_TOKEN
+
+          ./test/e2e.sh
