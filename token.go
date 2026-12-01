@@ -90,20 +90,29 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 
 	token, err := jwt.Parse(tokenString,
 		func(token *jwt.Token) (any, error) {
+			alg := token.Method.Alg()
+			if !isAllowedSigningAlg(alg) {
+				return nil, fmt.Errorf("disallowed signing algorithm %q", alg)
+			}
+
 			// Get the kid from the token header
 			kid, ok := token.Header["kid"].(string)
-			if !ok {
+			if !ok || kid == "" {
 				return nil, errors.New("missing kid in token header")
 			}
 
 			// Find the corresponding public key in JWKS
-			publicKey, err := v.jwks.GetPublicKey(ctx, kid)
+			vk, err := v.jwks.GetPublicKey(ctx, kid)
 			if err != nil {
 				return nil, fmt.Errorf("failed to get public key: %w", err)
 			}
+			if !vk.AllowsAlg(alg) {
+				return nil, fmt.Errorf("token algorithm %q is not compatible with key %q", alg, kid)
+			}
 
-			return publicKey, nil
+			return vk.PublicKey, nil
 		},
+		jwt.WithValidMethods(allowedSigningMethods),
 		jwt.WithAudience(v.config.TokenAudience()),
 		jwt.WithIssuer(v.config.Issuer),
 		jwt.WithLeeway(clockSkew),

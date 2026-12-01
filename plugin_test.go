@@ -2,11 +2,18 @@ package traefik_oidc_auth_plugin
 
 import (
 	"context"
+	"crypto"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +27,7 @@ import (
 
 // mockJWKSCache implements JWKSCache interface for testing
 type mockJWKSCache struct {
-	keys           map[string]*rsa.PublicKey
+	keys           map[string]*VerificationKey
 	refreshed      bool
 	errorOnGet     error
 	errorOnRefresh error
@@ -29,11 +36,11 @@ type mockJWKSCache struct {
 
 func newMockJWKSCache() *mockJWKSCache {
 	return &mockJWKSCache{
-		keys: make(map[string]*rsa.PublicKey),
+		keys: make(map[string]*VerificationKey),
 	}
 }
 
-func (m *mockJWKSCache) GetPublicKey(ctx context.Context, kid string) (*rsa.PublicKey, error) {
+func (m *mockJWKSCache) GetPublicKey(ctx context.Context, kid string) (*VerificationKey, error) {
 	m.getCalls.Add(1)
 
 	if m.errorOnGet != nil {
@@ -55,8 +62,17 @@ func (m *mockJWKSCache) Refresh(ctx context.Context) error {
 	return nil
 }
 
-func (m *mockJWKSCache) AddKey(kid string, publicKey *rsa.PublicKey) {
-	m.keys[kid] = publicKey
+func (m *mockJWKSCache) AddKey(kid string, publicKey crypto.PublicKey) {
+	m.keys[kid] = &VerificationKey{
+		PublicKey: publicKey,
+	}
+}
+
+func (m *mockJWKSCache) AddKeyWithAlg(kid string, publicKey crypto.PublicKey, alg string) {
+	m.keys[kid] = &VerificationKey{
+		PublicKey: publicKey,
+		Alg:       alg,
+	}
 }
 
 func (m *mockJWKSCache) GetCalls() int32 {
@@ -1449,6 +1465,316 @@ func TestVercelAuth_extractToken(t *testing.T) {
 			// Assert the result
 			if result != tt.expectedToken {
 				t.Errorf("extractToken() = %q, want %q", result, tt.expectedToken)
+			}
+		})
+	}
+}
+
+func rsaPublicKeyToJWK(kid string, alg string, pub *rsa.PublicKey) JWK {
+	return JWK{
+		Kid: kid,
+		Kty: "RSA",
+		Use: "sig",
+		Alg: alg,
+		N:   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+		E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
+	}
+}
+
+func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("Failed to generate RSA key: %v", err)
+	}
+	ec256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate P-256 key: %v", err)
+	}
+	ec384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate P-384 key: %v", err)
+	}
+	ec521Key, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate P-521 key: %v", err)
+	}
+	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("Failed to generate Ed25519 key: %v", err)
+	}
+
+	jwks := JWKS{
+		Keys: []JWK{
+			rsaPublicKeyToJWK("kid-rs256", "RS256", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-rs384", "RS384", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-rs512", "RS512", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-ps256", "PS256", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-ps384", "PS384", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-ps512", "PS512", &rsaKey.PublicKey),
+			rsaPublicKeyToJWK("kid-rsa-any", "", &rsaKey.PublicKey),
+			ecPublicKeyToJWK("kid-es256", "ES256", &ec256Key.PublicKey),
+			ecPublicKeyToJWK("kid-es384", "", &ec384Key.PublicKey),
+			ecPublicKeyToJWK("kid-es512", "ES512", &ec521Key.PublicKey),
+			ed25519PublicKeyToJWK("kid-eddsa", "EdDSA", edPub),
+			ed25519PublicKeyToJWK("kid-eddsa-no-alg", "", edPub),
+		},
+	}
+
+	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer jwksServer.Close()
+
+	cfg := CreateConfig()
+	cfg.Issuer = "https://oidc.vercel.com/test-team"
+	cfg.TeamSlug = "test-team"
+	cfg.ProjectName = "test-project"
+	cfg.Environment = "production"
+	cfg.JWKSEndpoint = jwksServer.URL
+
+	nextHandler := &mockNextHandler{}
+	handler, err := newWithClient(t.Context(), nextHandler, cfg, "test-vercel-auth", jwksServer.Client())
+	if err != nil {
+		t.Fatalf("Failed to initialize plugin: %v", err)
+	}
+
+	now := time.Now()
+	validClaims := jwt.RegisteredClaims{
+		Issuer:    cfg.Issuer,
+		Subject:   cfg.Subject(),
+		Audience:  []string{cfg.TokenAudience()},
+		ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(now),
+	}
+
+	validCases := []struct {
+		name    string
+		kid     string
+		method  jwt.SigningMethod
+		signKey any
+	}{
+		{"RS256", "kid-rs256", jwt.SigningMethodRS256, rsaKey},
+		{"RS384", "kid-rs384", jwt.SigningMethodRS384, rsaKey},
+		{"RS512", "kid-rs512", jwt.SigningMethodRS512, rsaKey},
+		{"PS256", "kid-ps256", jwt.SigningMethodPS256, rsaKey},
+		{"PS384", "kid-ps384", jwt.SigningMethodPS384, rsaKey},
+		{"PS512", "kid-ps512", jwt.SigningMethodPS512, rsaKey},
+		{"RSA without JWK alg using PS256", "kid-rsa-any", jwt.SigningMethodPS256, rsaKey},
+		{"RSA without JWK alg using RS384", "kid-rsa-any", jwt.SigningMethodRS384, rsaKey},
+		{"ES256", "kid-es256", jwt.SigningMethodES256, ec256Key},
+		{"ES384 without JWK alg", "kid-es384", jwt.SigningMethodES384, ec384Key},
+		{"ES512", "kid-es512", jwt.SigningMethodES512, ec521Key},
+		{"EdDSA", "kid-eddsa", jwt.SigningMethodEdDSA, edPriv},
+		{"EdDSA without JWK alg", "kid-eddsa-no-alg", jwt.SigningMethodEdDSA, edPriv},
+	}
+
+	for _, tc := range validCases {
+		t.Run("Accepts "+tc.name, func(t *testing.T) {
+			nextHandler.called.Store(false)
+
+			tok := jwt.NewWithClaims(tc.method, validClaims)
+			tok.Header["kid"] = tc.kid
+			tokenString, err := tok.SignedString(tc.signKey)
+			if err != nil {
+				t.Fatalf("Failed to sign %s token: %v", tc.name, err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+			req.Header.Set("Authorization", "Bearer "+tokenString)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusOK {
+				t.Fatalf("Expected status 200 for %s, got %d (%s)", tc.name, w.Code, w.Body.String())
+			}
+			if !nextHandler.called.Load() {
+				t.Fatalf("Expected next handler to be called for %s", tc.name)
+			}
+		})
+	}
+
+	t.Run("Rejects RSA token when JWK alg does not match", func(t *testing.T) {
+		nextHandler.called.Store(false)
+
+		// Sign with PS256 against a key constrained to RS256 in JWKS
+		tok := jwt.NewWithClaims(jwt.SigningMethodPS256, validClaims)
+		tok.Header["kid"] = "kid-rs256"
+		tokenString, err := tok.SignedString(rsaKey)
+		if err != nil {
+			t.Fatalf("Failed to sign token: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+		req.Header.Set("Authorization", "Bearer "+tokenString)
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("Expected status 401 for mismatched JWK alg, got %d", w.Code)
+		}
+		if nextHandler.called.Load() {
+			t.Fatal("Next handler must not be called for mismatched JWK alg")
+		}
+	})
+
+	t.Run("Rejects wrong key signature for ECDSA and EdDSA", func(t *testing.T) {
+		otherEC, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("Failed to generate P-256 key: %v", err)
+		}
+		_, otherEdPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("Failed to generate Ed25519 key: %v", err)
+		}
+
+		badTokens := []struct {
+			name    string
+			kid     string
+			method  jwt.SigningMethod
+			signKey any
+		}{
+			{"ECDSA wrong key", "kid-es256", jwt.SigningMethodES256, otherEC},
+			{"EdDSA wrong key", "kid-eddsa", jwt.SigningMethodEdDSA, otherEdPriv},
+			{"RSA token using EC kid", "kid-es256", jwt.SigningMethodRS256, rsaKey},
+		}
+
+		for _, bt := range badTokens {
+			nextHandler.called.Store(false)
+
+			tok := jwt.NewWithClaims(bt.method, validClaims)
+			tok.Header["kid"] = bt.kid
+			tokenString, err := tok.SignedString(bt.signKey)
+			if err != nil {
+				t.Fatalf("Failed to sign token: %v", err)
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+			req.Header.Set("Authorization", "Bearer "+tokenString)
+			w := httptest.NewRecorder()
+
+			handler.ServeHTTP(w, req)
+
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("Expected status 401 for %s, got %d", bt.name, w.Code)
+			}
+			if nextHandler.called.Load() {
+				t.Fatalf("Next handler must not be called for %s", bt.name)
+			}
+		}
+	})
+}
+
+func TestVercelAuth_validateToken_RejectsDisallowedAlgorithms(t *testing.T) {
+	keyPair, err := generateTestKeyPair("test-kid")
+	if err != nil {
+		t.Fatalf("Failed to generate test key pair: %v", err)
+	}
+
+	mockJWKS := newMockJWKSCache()
+	mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+	config := &Config{
+		Issuer:      "https://oidc.vercel.com/test-team",
+		TeamSlug:    "test-team",
+		ProjectName: "test-project",
+		Environment: "production",
+		TokenHeader: "Authorization",
+	}
+
+	now := time.Now()
+	claims := jwt.RegisteredClaims{
+		Issuer:    config.Issuer,
+		Subject:   config.Subject(),
+		Audience:  []string{config.TokenAudience()},
+		ExpiresAt: jwt.NewNumericDate(now.Add(time.Hour)),
+		IssuedAt:  jwt.NewNumericDate(now),
+	}
+
+	hmacSecret := keyPair.publicKey.N.Bytes()
+
+	makeUnsignedCustomAlgToken := func(alg string) string {
+		headerJSON, _ := json.Marshal(map[string]string{
+			"typ": "JWT",
+			"alg": alg,
+			"kid": keyPair.kid,
+		})
+		claimsJSON, _ := json.Marshal(claims)
+		return base64.RawURLEncoding.EncodeToString(headerJSON) + "." +
+			base64.RawURLEncoding.EncodeToString(claimsJSON) + "."
+	}
+
+	hs256Tok := jwt.NewWithClaims(jwt.SigningMethodHS256, claims)
+	hs256Tok.Header["kid"] = keyPair.kid
+	hs256String, err := hs256Tok.SignedString(hmacSecret)
+	if err != nil {
+		t.Fatalf("Failed to sign HS256 token: %v", err)
+	}
+
+	hs384Tok := jwt.NewWithClaims(jwt.SigningMethodHS384, claims)
+	hs384Tok.Header["kid"] = keyPair.kid
+	hs384String, err := hs384Tok.SignedString(hmacSecret)
+	if err != nil {
+		t.Fatalf("Failed to sign HS384 token: %v", err)
+	}
+
+	hs512Tok := jwt.NewWithClaims(jwt.SigningMethodHS512, claims)
+	hs512Tok.Header["kid"] = keyPair.kid
+	hs512String, err := hs512Tok.SignedString(hmacSecret)
+	if err != nil {
+		t.Fatalf("Failed to sign HS512 token: %v", err)
+	}
+
+	noneTok := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
+	noneTok.Header["kid"] = keyPair.kid
+	noneString, err := noneTok.SignedString(jwt.UnsafeAllowNoneSignatureType)
+	if err != nil {
+		t.Fatalf("Failed to create none token: %v", err)
+	}
+
+	disallowed := []struct {
+		name  string
+		token string
+	}{
+		{"HS256", hs256String},
+		{"HS384", hs384String},
+		{"HS512", hs512String},
+		{"none", noneString},
+		{"None (capitalized)", makeUnsignedCustomAlgToken("None")},
+		{"NONE (uppercase)", makeUnsignedCustomAlgToken("NONE")},
+	}
+
+	for _, tc := range disallowed {
+		t.Run("Rejects "+tc.name, func(t *testing.T) {
+			localJWKS := newMockJWKSCache()
+			localJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+			nextHandler := &mockNextHandler{}
+			plugin := &VercelAuth{
+				next:       nextHandler,
+				name:       "test-plugin",
+				log:        slog.New(slog.DiscardHandler),
+				config:     config,
+				jwks:       localJWKS,
+				tokenCache: make(map[string]tokenValidationCacheEntry),
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+			w := httptest.NewRecorder()
+
+			plugin.ServeHTTP(w, req)
+
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("Expected status 401 for %s, got %d", tc.name, w.Code)
+			}
+			if nextHandler.called.Load() {
+				t.Fatalf("Next handler must not be called for %s", tc.name)
+			}
+			if localJWKS.GetCalls() != 0 {
+				t.Fatalf("Expected disallowed %s token to be rejected before JWKS lookup, got %d lookups", tc.name, localJWKS.GetCalls())
 			}
 		})
 	}
