@@ -3,7 +3,6 @@ package traefik_oidc_auth_plugin
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -39,9 +38,8 @@ func (v *VercelAuth) extractToken(h http.Header) string {
 	return token
 }
 
-func validatedTokenCacheKey(tokenString string) string {
-	hash := sha256.Sum256([]byte(tokenString))
-	return base64.RawURLEncoding.EncodeToString(hash[:])
+func validatedTokenCacheKey(tokenString string) [32]byte {
+	return sha256.Sum256([]byte(tokenString))
 }
 
 func (v *VercelAuth) purgeExpiredValidatedTokens(now time.Time) int {

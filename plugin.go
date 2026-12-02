@@ -24,7 +24,7 @@ type VercelAuth struct {
 	config *Config
 	jwks   JWKSCache
 
-	tokenCache   map[string]tokenValidationCacheEntry
+	tokenCache   map[[32]byte]tokenValidationCacheEntry
 	tokenCacheMu sync.RWMutex
 }
 
@@ -73,7 +73,7 @@ func newWithClient(ctx context.Context, next http.Handler, config *Config, name 
 		name:       name,
 		log:        log,
 		config:     config,
-		tokenCache: make(map[string]tokenValidationCacheEntry),
+		tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
 	}
 
 	// Init JWKS cache
