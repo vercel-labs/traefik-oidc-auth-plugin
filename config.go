@@ -2,6 +2,8 @@ package traefik_oidc_auth_plugin
 
 import (
 	"errors"
+	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -44,6 +46,9 @@ func (c *Config) Validate() error {
 	if c.TeamSlug == "" {
 		return errors.New("property teamSlug is required")
 	}
+	if !isValidTeamSlug(c.TeamSlug) {
+		return errors.New("property teamSlug contains invalid characters")
+	}
 	if c.ProjectName == "" {
 		return errors.New("property projectName is required")
 	}
@@ -60,11 +65,60 @@ func (c *Config) Validate() error {
 		c.Issuer = "https://oidc.vercel.com/" + c.TeamSlug
 	}
 
+	err := validateHTTPSURL(c.Issuer, "issuer")
+	if err != nil {
+		return err
+	}
+
 	// Set default JWKS endpoint if not provided
 	if c.JWKSEndpoint == "" {
 		c.JWKSEndpoint = strings.TrimSuffix(c.Issuer, "/") + "/.well-known/jwks"
 	}
 
+	err = validateHTTPSURL(c.JWKSEndpoint, "jwksEndpoint")
+	if err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func isValidTeamSlug(slug string) bool {
+	if slug == "" {
+		return false
+	}
+	for i := 0; i < len(slug); i++ {
+		ch := slug[i]
+		isAlphaNum := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
+		if !isAlphaNum && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func validateHTTPSURL(rawURL string, fieldName string) error {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("property %s is not a valid URL: %w", fieldName, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("property %s must use https scheme", fieldName)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("property %s must include a host", fieldName)
+	}
+	if u.User != nil {
+		return fmt.Errorf("property %s must not include userinfo", fieldName)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("property %s must not include query parameters or fragments", fieldName)
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == "." || seg == ".." {
+			return fmt.Errorf("property %s must not contain relative path segments", fieldName)
+		}
+	}
 	return nil
 }
 

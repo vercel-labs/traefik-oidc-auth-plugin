@@ -779,6 +779,123 @@ func TestConfig_Validate_Issuer(t *testing.T) {
 	}
 }
 
+func TestConfig_Validate_SecurityChecks(t *testing.T) {
+	tests := []struct {
+		name        string
+		config      Config
+		shouldError bool
+	}{
+		{
+			name: "valid config with underscores and hyphens in teamSlug",
+			config: Config{
+				TeamSlug:    "my_team-123",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: false,
+		},
+		{
+			name: "rejects teamSlug with path traversal",
+			config: Config{
+				TeamSlug:    "../other-team",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects teamSlug with slash",
+			config: Config{
+				TeamSlug:    "team/sub",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects teamSlug with colon",
+			config: Config{
+				TeamSlug:    "team:project:injected",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects teamSlug with query string",
+			config: Config{
+				TeamSlug:    "team?foo=bar",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects http issuer",
+			config: Config{
+				Issuer:      "http://oidc.vercel.com/test-team",
+				TeamSlug:    "test-team",
+				ProjectName: "my-project",
+				Environment: "production",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects http jwksEndpoint",
+			config: Config{
+				TeamSlug:     "test-team",
+				ProjectName:  "my-project",
+				Environment:  "production",
+				JWKSEndpoint: "http://oidc.vercel.com/test-team/.well-known/jwks",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects jwksEndpoint with userinfo",
+			config: Config{
+				TeamSlug:     "test-team",
+				ProjectName:  "my-project",
+				Environment:  "production",
+				JWKSEndpoint: "https://user:pass@oidc.vercel.com/.well-known/jwks",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects jwksEndpoint with query parameters",
+			config: Config{
+				TeamSlug:     "test-team",
+				ProjectName:  "my-project",
+				Environment:  "production",
+				JWKSEndpoint: "https://oidc.vercel.com/.well-known/jwks?foo=bar",
+			},
+			shouldError: true,
+		},
+		{
+			name: "rejects jwksEndpoint with relative path segments",
+			config: Config{
+				TeamSlug:     "test-team",
+				ProjectName:  "my-project",
+				Environment:  "production",
+				JWKSEndpoint: "https://oidc.vercel.com/test-team/../other/.well-known/jwks",
+			},
+			shouldError: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := tt.config
+			err := cfg.Validate()
+			if tt.shouldError && err == nil {
+				t.Fatalf("Expected Validate() to fail for %s, got nil", tt.name)
+			}
+			if !tt.shouldError && err != nil {
+				t.Fatalf("Expected Validate() to succeed for %s, got: %v", tt.name, err)
+			}
+		})
+	}
+}
+
 func TestConfig_subjectMatches(t *testing.T) {
 	subject := func(teamSlug, projectName, environment string) string {
 		return fmt.Sprintf("owner:%s:project:%s:environment:%s", teamSlug, projectName, environment)
@@ -1610,7 +1727,7 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 		},
 	}
 
-	jwksServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	jwksServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(jwks)
 	}))
@@ -1867,5 +1984,40 @@ func TestVercelAuth_validateToken_RejectsDisallowedAlgorithms(t *testing.T) {
 				t.Fatalf("Expected disallowed %s token to be rejected before JWKS lookup, got %d lookups", tc.name, localJWKS.GetCalls())
 			}
 		})
+	}
+}
+
+func TestNew_RedirectRejection(t *testing.T) {
+	targetReached := &atomic.Bool{}
+	targetServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetReached.Store(true)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{testJWK}})
+	}))
+	defer targetServer.Close()
+
+	redirectServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetServer.URL, http.StatusFound)
+	}))
+	defer redirectServer.Close()
+
+	origTransport := http.DefaultTransport
+	t.Cleanup(func() {
+		http.DefaultTransport = origTransport
+	})
+	http.DefaultTransport = redirectServer.Client().Transport
+
+	cfg := CreateConfig()
+	cfg.TeamSlug = "test-team"
+	cfg.ProjectName = "test-project"
+	cfg.Environment = "production"
+	cfg.JWKSEndpoint = redirectServer.URL + "/.well-known/jwks"
+
+	_, err := New(t.Context(), &mockNextHandler{}, cfg, "test-plugin")
+	if err == nil {
+		t.Fatal("Expected New() to fail when JWKS endpoint returns a redirect")
+	}
+	if targetReached.Load() {
+		t.Fatal("Expected HTTP client not to follow redirect from JWKS endpoint")
 	}
 }

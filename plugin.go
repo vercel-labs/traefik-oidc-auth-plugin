@@ -31,8 +31,14 @@ type VercelAuth struct {
 
 // New creates a new VercelAuth plugin instance.
 func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
-	// Init the HTTP client with custom TLS options
-	transport := http.DefaultTransport.(*http.Transport)
+	// Clone the default HTTP transport
+	var transport *http.Transport
+	defaultTransport, ok := http.DefaultTransport.(*http.Transport)
+	if ok {
+		transport = defaultTransport.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
@@ -40,6 +46,10 @@ func New(ctx context.Context, next http.Handler, config *Config, name string) (h
 
 	client := &http.Client{
 		Transport: transport,
+		// Disable redirects to prevent SSRF
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
 
 	// Return the plugin
