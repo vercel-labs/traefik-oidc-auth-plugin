@@ -430,6 +430,75 @@ func TestJWKSCache_InvalidJSON(t *testing.T) {
 	}
 }
 
+func TestJWKSCache_OversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[`))
+		padding := make([]byte, maxJWKSResponseBytes)
+		for i := range padding {
+			padding[i] = ' '
+		}
+		_, _ = w.Write(padding)
+		_, _ = w.Write([]byte(`]}`))
+	}))
+	defer server.Close()
+
+	cache := &jwksCache{
+		log:      slog.New(slog.DiscardHandler),
+		client:   server.Client(),
+		endpoint: server.URL,
+		cache:    make(map[string]*VerificationKey),
+	}
+
+	_, err := cache.GetPublicKey(t.Context(), "test-kid")
+	if err == nil {
+		t.Fatal("Expected error for oversized JWKS response, got nil")
+	}
+}
+
+func TestJWKSCache_EmptyKeySetPreservesExistingCache(t *testing.T) {
+	returnEmpty := &atomic.Bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if returnEmpty.Load() {
+			_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{testJWK}})
+	}))
+	defer server.Close()
+
+	cache := &jwksCache{
+		log:      slog.New(slog.DiscardHandler),
+		client:   server.Client(),
+		endpoint: server.URL,
+		cache:    make(map[string]*VerificationKey),
+	}
+
+	// Populate initial cache
+	vk, err := cache.GetPublicKey(t.Context(), "test-kid")
+	if err != nil || vk == nil {
+		t.Fatalf("Expected initial key fetch to succeed, got key=%v, err=%v", vk, err)
+	}
+
+	// Expire refresh cooldown and make upstream return an empty key set
+	cache.refreshMu.Lock()
+	cache.lastRefresh = time.Now().Add(-2 * minRefreshInterval)
+	cache.refreshMu.Unlock()
+	returnEmpty.Store(true)
+
+	err = cache.Refresh(t.Context())
+	if err == nil {
+		t.Fatal("Expected Refresh() to fail when JWKS returns no valid keys")
+	}
+
+	// Previously cached key must still be intact
+	vkAfter, err := cache.GetPublicKey(t.Context(), "test-kid")
+	if err != nil || vkAfter == nil {
+		t.Fatalf("Expected existing cached key to be preserved, got key=%v, err=%v", vkAfter, err)
+	}
+}
+
 func ecPublicKeyToJWK(kid string, alg string, pub *ecdsa.PublicKey) JWK {
 	var (
 		crv       string

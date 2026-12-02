@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -16,6 +17,8 @@ const (
 	minRefreshInterval = 10 * time.Minute
 	// Timeout for network requests
 	requestTimeout = 10 * time.Second
+	// Maximum size of JWKS response body
+	maxJWKSResponseBytes = 1 << 20 // 1MB
 	// User agent for network requests
 	userAgent = "traefik-vercel-auth/1"
 )
@@ -155,8 +158,16 @@ func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*VerificationKey,
 		return nil, fmt.Errorf("JWKS endpoint returned status %d", res.StatusCode)
 	}
 
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxJWKSResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("failed to read JWKS response body: %w", err)
+	}
+	if len(body) > maxJWKSResponseBytes {
+		return nil, fmt.Errorf("JWKS response exceeds maximum size of %d bytes", maxJWKSResponseBytes)
+	}
+
 	var jwks JWKS
-	err = json.NewDecoder(res.Body).Decode(&jwks)
+	err = json.Unmarshal(body, &jwks)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode JWKS: %w", err)
 	}
@@ -184,6 +195,10 @@ func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*VerificationKey,
 		}
 
 		keys[k.Kid] = vk
+	}
+
+	if len(keys) == 0 {
+		return nil, errors.New("JWKS response contained no valid verification keys")
 	}
 
 	return keys, nil
