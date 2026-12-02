@@ -764,7 +764,8 @@ func TestConfig_Validate_Issuer(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			config := newConfig(tt.issuer)
-			if err := config.Validate(); err != nil {
+			err := config.Validate()
+			if err != nil {
 				t.Fatalf("Validate() returned error: %v", err)
 			}
 			if config.Issuer != tt.wantIssuer {
@@ -1104,9 +1105,10 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
 
 		plugin := &VercelAuth{
-			config:     config,
-			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			config:            config,
+			jwks:              mockJWKS,
+			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
+			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -1132,14 +1134,18 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 
 		tokenHash := validatedTokenCacheKey(tokenString)
 		plugin.tokenCacheMu.RLock()
-		entry, ok := plugin.tokenCache[tokenHash]
+		_, inValidCache := plugin.tokenCache[tokenHash]
 		plugin.tokenCacheMu.RUnlock()
+		if inValidCache {
+			t.Fatal("Expected invalid token not to be stored in validated tokenCache")
+		}
+
+		plugin.invalidTokenCache.mu.Lock()
+		entry, ok := plugin.invalidTokenCache.entries[tokenHash]
+		plugin.invalidTokenCache.mu.Unlock()
 
 		if !ok {
-			t.Fatal("Expected invalid token to be cached")
-		}
-		if entry.errMessage == nil {
-			t.Fatal("Expected cached invalid token entry to include an error message")
+			t.Fatal("Expected invalid token to be cached in invalidTokenCache")
 		}
 
 		minExpected := before.Add(maxValidatedTokenCacheTTL).Add(-2 * time.Second)
@@ -1155,12 +1161,95 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		mockJWKS.errorOnGet = errors.New("JWKS cache error")
 
 		err = plugin.validateToken(t.Context(), tokenString)
-		if err == nil {
-			t.Fatal("Expected cached invalid token error, got nil")
+		if !errors.Is(err, errInvalidTokenCached) {
+			t.Fatalf("Expected cached invalid token error %v, got %v", errInvalidTokenCached, err)
 		}
 
 		if mockJWKS.GetCalls() != 1 {
 			t.Fatalf("Expected cached invalid token to avoid new JWKS lookup, got %d calls", mockJWKS.GetCalls())
+		}
+	})
+
+	t.Run("invalid token cache enforces max capacity and LRU eviction", func(t *testing.T) {
+		mockJWKS := newMockJWKSCache()
+		mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+		plugin := &VercelAuth{
+			config:            config,
+			jwks:              mockJWKS,
+			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
+			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+		}
+
+		for i := range maxInvalidTokenCacheSize {
+			tok := fmt.Sprintf("invalid-token-%d", i)
+			err = plugin.validateToken(t.Context(), tok)
+			if err == nil {
+				t.Fatalf("Expected error for invalid token %d", i)
+			}
+		}
+
+		// Touch invalid-token-0 so it becomes most-recently-used and invalid-token-1 becomes LRU
+		validationErr := plugin.validateToken(t.Context(), "invalid-token-0")
+		if !errors.Is(validationErr, errInvalidTokenCached) {
+			t.Fatalf("Expected cached invalid token error for token 0, got: %v", validationErr)
+		}
+
+		// Inserting one more unique invalid token should evict invalid-token-1
+		validationErr = plugin.validateToken(t.Context(), "invalid-token-overflow")
+		if validationErr == nil {
+			t.Fatal("Expected error for overflow invalid token")
+		}
+
+		plugin.invalidTokenCache.mu.Lock()
+		cacheLen := len(plugin.invalidTokenCache.entries)
+		_, hasToken0 := plugin.invalidTokenCache.entries[validatedTokenCacheKey("invalid-token-0")]
+		_, hasToken1 := plugin.invalidTokenCache.entries[validatedTokenCacheKey("invalid-token-1")]
+		_, hasOverflow := plugin.invalidTokenCache.entries[validatedTokenCacheKey("invalid-token-overflow")]
+		plugin.invalidTokenCache.mu.Unlock()
+
+		if cacheLen != maxInvalidTokenCacheSize {
+			t.Fatalf("Expected invalid token cache size %d, got %d", maxInvalidTokenCacheSize, cacheLen)
+		}
+		if !hasToken0 {
+			t.Fatal("Expected recently accessed invalid-token-0 to remain in cache")
+		}
+		if hasToken1 {
+			t.Fatal("Expected least-recently-used invalid-token-1 to be evicted")
+		}
+		if !hasOverflow {
+			t.Fatal("Expected newly inserted overflow token to be in cache")
+		}
+	})
+
+	t.Run("oversized token is rejected early without caching or JWKS lookup", func(t *testing.T) {
+		mockJWKS := newMockJWKSCache()
+		mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+		plugin := &VercelAuth{
+			config:            config,
+			jwks:              mockJWKS,
+			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
+			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+		}
+
+		oversizedToken := strings.Repeat("a", maxTokenLength+1)
+		err := plugin.validateToken(t.Context(), oversizedToken)
+		if err == nil {
+			t.Fatal("Expected error for oversized token, got nil")
+		}
+		if !strings.Contains(err.Error(), "exceeds maximum length") {
+			t.Fatalf("Expected oversized token error message, got: %v", err)
+		}
+		if mockJWKS.GetCalls() != 0 {
+			t.Fatalf("Expected 0 JWKS lookups for oversized token, got %d", mockJWKS.GetCalls())
+		}
+
+		plugin.invalidTokenCache.mu.Lock()
+		invalidLen := len(plugin.invalidTokenCache.entries)
+		plugin.invalidTokenCache.mu.Unlock()
+		if invalidLen != 0 {
+			t.Fatalf("Expected oversized token not to be cached, got %d entries", invalidLen)
 		}
 	})
 }

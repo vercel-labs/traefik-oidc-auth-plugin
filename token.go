@@ -12,11 +12,16 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
-const maxValidatedTokenCacheTTL = 5 * time.Minute
+const (
+	maxValidatedTokenCacheTTL = 5 * time.Minute
+	maxInvalidTokenCacheSize  = 1000
+	maxTokenLength            = 8192
+)
+
+var errInvalidTokenCached = errors.New("token validation failed (cached)")
 
 type tokenValidationCacheEntry struct {
-	expiresAt  time.Time
-	errMessage error
+	expiresAt time.Time
 }
 
 // extractToken extracts the JWT token from the request.
@@ -62,6 +67,9 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 	if tokenString == "" {
 		return fmt.Errorf("token is empty")
 	}
+	if len(tokenString) > maxTokenLength {
+		return fmt.Errorf("token exceeds maximum length of %d bytes", maxTokenLength)
+	}
 
 	tokenHash := validatedTokenCacheKey(tokenString)
 	now := time.Now()
@@ -73,8 +81,7 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 	if ok {
 		// Return the cached result if present
 		if now.Before(entry.expiresAt) {
-			// We cache invalid tokens too to prevent flooding
-			return entry.errMessage
+			return nil
 		}
 
 		// Best-effort cleanup for stale entries
@@ -84,6 +91,11 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 			delete(v.tokenCache, tokenHash)
 		}
 		v.tokenCacheMu.Unlock()
+	}
+
+	// Check if this token recently failed validation
+	if v.invalidTokenCache.get(tokenHash, now) {
+		return errInvalidTokenCached
 	}
 
 	token, err := jwt.Parse(tokenString,
@@ -120,51 +132,26 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 			// Cache validation failure up to the max cache TTL
-			v.tokenCacheMu.Lock()
-			v.tokenCache[tokenHash] = tokenValidationCacheEntry{
-				expiresAt:  now.Add(maxValidatedTokenCacheTTL),
-				errMessage: err,
-			}
-			v.tokenCacheMu.Unlock()
+			v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
 		}
 
 		return err
 	} else if !token.Valid {
 		err = errors.New("token is not valid")
-
-		// Cache validation failure up to the max cache TTL
-		v.tokenCacheMu.Lock()
-		v.tokenCache[tokenHash] = tokenValidationCacheEntry{
-			expiresAt:  now.Add(maxValidatedTokenCacheTTL),
-			errMessage: err,
-		}
-		v.tokenCacheMu.Unlock()
-
+		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
 		return err
 	}
 
 	subject, err := token.Claims.GetSubject()
 	if err != nil {
 		err = fmt.Errorf("token subject claim is invalid: %w", err)
-		v.tokenCacheMu.Lock()
-		v.tokenCache[tokenHash] = tokenValidationCacheEntry{
-			expiresAt:  now.Add(maxValidatedTokenCacheTTL),
-			errMessage: err,
-		}
-		v.tokenCacheMu.Unlock()
-
+		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
 		return err
 	}
 
 	if !v.config.subjectMatches(subject) {
 		err = errors.New("token has invalid subject")
-		v.tokenCacheMu.Lock()
-		v.tokenCache[tokenHash] = tokenValidationCacheEntry{
-			expiresAt:  now.Add(maxValidatedTokenCacheTTL),
-			errMessage: err,
-		}
-		v.tokenCacheMu.Unlock()
-
+		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
 		return err
 	}
 
