@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -518,10 +519,12 @@ func ecPublicKeyToJWK(kid string, alg string, pub *ecdsa.PublicKey) JWK {
 		panic("unsupported curve")
 	}
 
-	xBytes := make([]byte, coordSize)
-	yBytes := make([]byte, coordSize)
-	pub.X.FillBytes(xBytes)
-	pub.Y.FillBytes(yBytes)
+	raw, err := pub.Bytes()
+	if err != nil {
+		panic(fmt.Sprintf("failed to encode ECDSA public key: %v", err))
+	}
+	xBytes := raw[1 : 1+coordSize]
+	yBytes := raw[1+coordSize : 1+2*coordSize]
 
 	return JWK{
 		Kid: kid,
@@ -562,6 +565,18 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to generate Ed25519 key: %v", err)
 	}
+	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
+	}
+	mldsa65Key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-65 key: %v", err)
+	}
+	mldsa87Key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-87 key: %v", err)
+	}
 
 	rsaPS256 := testJWK
 	rsaPS256.Kid = "rsa-ps256"
@@ -577,6 +592,10 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 	ec521JWK := ecPublicKeyToJWK("ec-p521", "ES512", &ec521Key.PublicKey)
 	edJWK := ed25519PublicKeyToJWK("ed25519", "EdDSA", edPub)
 	edNoAlgJWK := ed25519PublicKeyToJWK("ed25519-no-alg", "", edPub)
+	mldsa44JWK := mldsaPublicKeyToJWK("mldsa-44", mldsa44Key.PublicKey())
+	mldsa65JWK := mldsaPublicKeyToJWK("mldsa-65", mldsa65Key.PublicKey())
+	mldsa65JWK.Use = ""
+	mldsa87JWK := mldsaPublicKeyToJWK("mldsa-87", mldsa87Key.PublicKey())
 
 	// Invalid / disallowed keys that must be skipped without breaking valid keys
 	octHS256 := JWK{
@@ -603,6 +622,15 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 	ecOffCurve.X = base64.RawURLEncoding.EncodeToString(zeroCoord)
 	ecOffCurve.Y = base64.RawURLEncoding.EncodeToString(zeroCoord)
 
+	akpNoAlg := mldsaPublicKeyToJWK("akp-no-alg", mldsa44Key.PublicKey())
+	akpNoAlg.Alg = ""
+
+	akpWithPriv := mldsaPublicKeyToJWK("akp-with-priv", mldsa44Key.PublicKey())
+	akpWithPriv.Priv = base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())
+
+	akpWrongAlg := mldsaPublicKeyToJWK("akp-wrong-alg", mldsa44Key.PublicKey())
+	akpWrongAlg.Alg = algMLDSA65
+
 	jwks := JWKS{
 		Keys: []JWK{
 			testJWK,
@@ -613,12 +641,18 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 			ec521JWK,
 			edJWK,
 			edNoAlgJWK,
+			mldsa44JWK,
+			mldsa65JWK,
+			mldsa87JWK,
 			octHS256,
 			rsaHS256,
 			rsaNone,
 			encKey,
 			ecWrongAlg,
 			ecOffCurve,
+			akpNoAlg,
+			akpWithPriv,
+			akpWrongAlg,
 		},
 	}
 
@@ -644,6 +678,9 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 		"ec-p521",
 		"ed25519",
 		"ed25519-no-alg",
+		"mldsa-44",
+		"mldsa-65",
+		"mldsa-87",
 	}
 	for _, kid := range validKids {
 		vk, err := cache.GetPublicKey(t.Context(), kid)
@@ -663,6 +700,9 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 		"ec-enc",
 		"ec-wrong-alg",
 		"ec-off-curve",
+		"akp-no-alg",
+		"akp-with-priv",
+		"akp-wrong-alg",
 	}
 	for _, kid := range skippedKids {
 		cache.mu.RLock()
@@ -686,6 +726,12 @@ func TestJWK_ToVerificationKey_ValidationErrors(t *testing.T) {
 		t.Fatalf("Failed to generate Ed25519 key: %v", err)
 	}
 	validOKP := ed25519PublicKeyToJWK("okp", "EdDSA", edPub)
+
+	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
+	}
+	validAKP := mldsaPublicKeyToJWK("akp", mldsa44Key.PublicKey())
 
 	tests := []struct {
 		name string
@@ -751,6 +797,46 @@ func TestJWK_ToVerificationKey_ValidationErrors(t *testing.T) {
 		{
 			name: "OKP mismatched alg",
 			jwk:  JWK{Kid: "k1", Kty: "OKP", Crv: "Ed25519", Alg: "ES256", X: validOKP.X},
+		},
+		{
+			name: "AKP missing required alg",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Pub: validAKP.Pub},
+		},
+		{
+			name: "AKP missing required pub",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44},
+		},
+		{
+			name: "AKP forbidden priv parameter in public key",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: validAKP.Pub, Priv: base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())},
+		},
+		{
+			name: "AKP incompatible allowed alg EdDSA",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algEdDSA, Pub: validAKP.Pub},
+		},
+		{
+			name: "AKP unsupported ML-DSA variant",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: "ML-DSA-1024", Pub: validAKP.Pub},
+		},
+		{
+			name: "AKP invalid base64url pub",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: "not!valid!base64"},
+		},
+		{
+			name: "AKP padded base64url pub rejected",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: base64.URLEncoding.EncodeToString(mldsa44Key.PublicKey().Bytes())},
+		},
+		{
+			name: "AKP wrong pub byte length for alg",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA65, Pub: validAKP.Pub},
+		},
+		{
+			name: "AKP unexpected non-AKP crv parameter",
+			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: validAKP.Pub, Crv: "Ed25519"},
+		},
+		{
+			name: "RSA key with ML-DSA alg",
+			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: algMLDSA44, N: testJWK.N, E: testJWK.E},
 		},
 	}
 

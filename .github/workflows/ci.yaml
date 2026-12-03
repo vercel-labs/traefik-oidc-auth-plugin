@@ -14,6 +14,8 @@ jobs:
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
+    env:
+      YAEGI_VERSION: 'v2.0.0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,8 +25,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Build plugin package
+        run: go build ./...
+
       - name: Run go vet
         run: go vet ./...
+
+      - name: Install Yaegi v2 CLI
+        run: go install github.com/traefik/yaegi/v2/cmd/yaegi@${YAEGI_VERSION}
 
       - name: Run unit tests
         run: go test -v -race ./...

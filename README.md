@@ -4,6 +4,10 @@ A Traefik middleware plugin that validates [Vercel OpenID Connect (OIDC) tokens]
 
 This plugin integrates with Vercel's OIDC authentication system to protect your services hosted outside of Vercel and served behind Traefik. It validates JWT tokens issued by Vercel, ensuring that only authorized requests from your Vercel deployments can access your backend services.
 
+### Requirements
+
+**Traefik v3.8.0 or later** is required because the plugin targets Traefik's Yaegi v2 runtime.
+
 ## Configuration
 
 ### Traefik startup configuration

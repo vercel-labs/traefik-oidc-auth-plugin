@@ -15,7 +15,7 @@ import (
 const (
 	maxValidatedTokenCacheTTL = 5 * time.Minute
 	maxInvalidTokenCacheSize  = 1000
-	maxTokenLength            = 8192
+	maxTokenLength            = 16 << 10 // 16KB
 )
 
 var errInvalidTokenCached = errors.New("token validation failed (cached)")

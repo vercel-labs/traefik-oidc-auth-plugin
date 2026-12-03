@@ -1,5 +1,6 @@
 displayName: Vercel OIDC Authentication
 type: middleware
+runtimeVersion: v2
 import: github.com/vercel-labs/traefik-oidc-auth-plugin
 summary: Vercel OIDC Plugin for Traefik
 testData:

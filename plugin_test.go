@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -1709,6 +1710,18 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to generate Ed25519 key: %v", err)
 	}
+	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
+	}
+	mldsa65Key, err := mldsa.GenerateKey(mldsa.MLDSA65())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-65 key: %v", err)
+	}
+	mldsa87Key, err := mldsa.GenerateKey(mldsa.MLDSA87())
+	if err != nil {
+		t.Fatalf("Failed to generate ML-DSA-87 key: %v", err)
+	}
 
 	jwks := JWKS{
 		Keys: []JWK{
@@ -1724,6 +1737,9 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 			ecPublicKeyToJWK("kid-es512", "ES512", &ec521Key.PublicKey),
 			ed25519PublicKeyToJWK("kid-eddsa", "EdDSA", edPub),
 			ed25519PublicKeyToJWK("kid-eddsa-no-alg", "", edPub),
+			mldsaPublicKeyToJWK("kid-mldsa44", mldsa44Key.PublicKey()),
+			mldsaPublicKeyToJWK("kid-mldsa65", mldsa65Key.PublicKey()),
+			mldsaPublicKeyToJWK("kid-mldsa87", mldsa87Key.PublicKey()),
 		},
 	}
 
@@ -1774,6 +1790,9 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 		{"ES512", "kid-es512", jwt.SigningMethodES512, ec521Key},
 		{"EdDSA", "kid-eddsa", jwt.SigningMethodEdDSA, edPriv},
 		{"EdDSA without JWK alg", "kid-eddsa-no-alg", jwt.SigningMethodEdDSA, edPriv},
+		{"ML-DSA-44", "kid-mldsa44", SigningMethodMLDSA44, mldsa44Key},
+		{"ML-DSA-65", "kid-mldsa65", SigningMethodMLDSA65, mldsa65Key},
+		{"ML-DSA-87", "kid-mldsa87", SigningMethodMLDSA87, mldsa87Key},
 	}
 
 	for _, tc := range validCases {
@@ -1827,7 +1846,7 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 		}
 	})
 
-	t.Run("Rejects wrong key signature for ECDSA and EdDSA", func(t *testing.T) {
+	t.Run("Rejects wrong key signature for ECDSA, EdDSA, and ML-DSA", func(t *testing.T) {
 		otherEC, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatalf("Failed to generate P-256 key: %v", err)
@@ -1835,6 +1854,10 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 		_, otherEdPriv, err := ed25519.GenerateKey(rand.Reader)
 		if err != nil {
 			t.Fatalf("Failed to generate Ed25519 key: %v", err)
+		}
+		otherMLDSA44, err := mldsa.GenerateKey(mldsa.MLDSA44())
+		if err != nil {
+			t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
 		}
 
 		badTokens := []struct {
@@ -1846,6 +1869,10 @@ func TestVercelAuth_EndToEnd_AsymmetricAlgorithms(t *testing.T) {
 			{"ECDSA wrong key", "kid-es256", jwt.SigningMethodES256, otherEC},
 			{"EdDSA wrong key", "kid-eddsa", jwt.SigningMethodEdDSA, otherEdPriv},
 			{"RSA token using EC kid", "kid-es256", jwt.SigningMethodRS256, rsaKey},
+			{"ML-DSA-44 wrong key", "kid-mldsa44", SigningMethodMLDSA44, otherMLDSA44},
+			{"ML-DSA-44 token using ML-DSA-65 kid", "kid-mldsa65", SigningMethodMLDSA44, mldsa44Key},
+			{"ML-DSA-44 token using RS256 kid", "kid-rs256", SigningMethodMLDSA44, mldsa44Key},
+			{"RS256 token using ML-DSA-44 kid", "kid-mldsa44", jwt.SigningMethodRS256, rsaKey},
 		}
 
 		for _, bt := range badTokens {

@@ -8,6 +8,17 @@ This project includes extensive unit tests, which you can run with:
 go test -v -race ./...
 ```
 
+### Testing with the Yaegi v2 CLI
+
+To run the plugin test suite directly inside the [Yaegi v2](https://github.com/traefik/yaegi/tree/v2) interpreter with Traefik's plugin restrictions (`-restricted -aot`):
+
+```sh
+go install github.com/traefik/yaegi/v2/cmd/yaegi@v2.0.0
+yaegi -restricted -aot -allow-stale-aot ./test/yaegi
+```
+
+When `yaegi` is installed on your `PATH` (or `YAEGI_BIN` is set), `go test ./...` also executes this check automatically via `TestYaegiCLI`.
+
 ## Testing with Traefik
 
 Testing with Traefik requires running the plugin in ["local mode"](https://github.com/traefik/plugindemo?tab=readme-ov-file#local-mode).
