@@ -81,7 +81,8 @@ func (c *invalidTokenLRU) put(key [32]byte, expiresAt time.Time) {
 	}
 
 	// Update existing entry's TTL and promote it to most-recently-used
-	if node, ok := c.entries[key]; ok {
+	node, ok := c.entries[key]
+	if ok {
 		node.expiresAt = expiresAt
 		c.moveToFront(node)
 		return
@@ -95,7 +96,7 @@ func (c *invalidTokenLRU) put(key [32]byte, expiresAt time.Time) {
 	}
 
 	// Insert the new entry at the head (most-recently-used)
-	node := &invalidTokenCacheEntry{
+	node = &invalidTokenCacheEntry{
 		key:       key,
 		expiresAt: expiresAt,
 	}

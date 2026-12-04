@@ -14,7 +14,7 @@ To run the plugin test suite directly inside the [Yaegi v2](https://github.com/t
 
 ```sh
 go install github.com/traefik/yaegi/v2/cmd/yaegi@v2.0.0
-yaegi -restricted -aot -allow-stale-aot ./test/yaegi
+yaegi -restricted -aot -allow-stale-aot -src encoding/json/v2 ./test/yaegi
 ```
 
 When `yaegi` is installed on your `PATH` (or `YAEGI_BIN` is set), `go test ./...` also executes this check automatically via `TestYaegiCLI`.

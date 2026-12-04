@@ -1,370 +1,300 @@
 package traefik_oidc_auth_plugin
 
 import (
-	"crypto"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/elliptic"
 	"crypto/mldsa"
-	"crypto/rsa"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"math"
-	"math/big"
-	"strings"
+	"log/slog"
+
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
-const (
-	algRS256   = "RS256"
-	algRS384   = "RS384"
-	algRS512   = "RS512"
-	algPS256   = "PS256"
-	algPS384   = "PS384"
-	algPS512   = "PS512"
-	algES256   = "ES256"
-	algES384   = "ES384"
-	algES512   = "ES512"
-	algEdDSA   = "EdDSA"
-	algMLDSA44 = "ML-DSA-44"
-	algMLDSA65 = "ML-DSA-65"
-	algMLDSA87 = "ML-DSA-87"
-)
-
-// allowedSigningMethods lists all asymmetric JWS signing algorithms accepted by the plugin
-// Symmetric (HS*) and unsecured ("none") algorithms are intentionally excluded
-var allowedSigningMethods = []string{
-	algRS256,
-	algRS384,
-	algRS512,
-	algPS256,
-	algPS384,
-	algPS512,
-	algES256,
-	algES384,
-	algES512,
-	algEdDSA,
-	algMLDSA44,
-	algMLDSA65,
-	algMLDSA87,
+func init() {
+	// Reject small-order Ed25519 public keys (RFC 8032 / jwx security recommendation).
+	_ = jwk.Settings(jwk.WithRejectSmallOrderEd25519Keys(true))
 }
 
-func isAllowedSigningAlg(alg string) bool {
-	if alg == "" || strings.EqualFold(alg, "none") || strings.HasPrefix(strings.ToUpper(alg), "HS") {
+func isAllowedSigningAlg(alg jwa.SignatureAlgorithm) bool {
+	if alg.IsSymmetric() {
 		return false
 	}
 
 	switch alg {
-	case algRS256, algRS384, algRS512,
-		algPS256, algPS384, algPS512,
-		algES256, algES384, algES512,
-		algEdDSA,
-		algMLDSA44, algMLDSA65, algMLDSA87:
+	case jwa.RS256(), jwa.RS384(), jwa.RS512(),
+		jwa.PS256(), jwa.PS384(), jwa.PS512(),
+		jwa.ES256(), jwa.ES384(), jwa.ES512(),
+		jwa.EdDSA(), jwa.EdDSAEd25519(),
+		jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87():
 		return true
 	default:
 		return false
 	}
 }
 
-func isRSASigningAlg(alg string) bool {
+func isRSASigningAlg(alg jwa.SignatureAlgorithm) bool {
 	switch alg {
-	case algRS256, algRS384, algRS512, algPS256, algPS384, algPS512:
+	case jwa.RS256(), jwa.RS384(), jwa.RS512(),
+		jwa.PS256(), jwa.PS384(), jwa.PS512():
 		return true
 	default:
 		return false
 	}
 }
 
-// VerificationKey holds a parsed asymmetric public key and any algorithm constraint from its JWK
-type VerificationKey struct {
-	PublicKey crypto.PublicKey
-	Alg       string
+func ecCurveAlg(crv jwa.EllipticCurveAlgorithm) (jwa.SignatureAlgorithm, bool) {
+	switch crv {
+	case jwa.P256():
+		return jwa.ES256(), true
+	case jwa.P384():
+		return jwa.ES384(), true
+	case jwa.P521():
+		return jwa.ES512(), true
+	default:
+		return jwa.EmptySignatureAlgorithm(), false
+	}
 }
 
-// AllowsAlg reports whether this key can be used to verify a JWT signed with alg
-func (vk *VerificationKey) AllowsAlg(alg string) bool {
-	if vk == nil || vk.PublicKey == nil || !isAllowedSigningAlg(alg) {
-		return false
-	}
-	if vk.Alg != "" && vk.Alg != alg {
+// keyAllowsAlg reports whether a validated public JWK can verify a JWT signed with alg.
+func keyAllowsAlg(key jwk.Key, alg jwa.SignatureAlgorithm) bool {
+	if key == nil || jwk.IsUnsupportedKey(key) || !isAllowedSigningAlg(alg) {
 		return false
 	}
 
-	switch pk := vk.PublicKey.(type) {
-	case *rsa.PublicKey:
-		return pk != nil && isRSASigningAlg(alg)
-	case *ecdsa.PublicKey:
-		if pk == nil {
+	switch key.(type) {
+	case jwk.SymmetricKey, jwk.RSAPrivateKey, jwk.ECDSAPrivateKey, jwk.OKPPrivateKey, jwk.AKPPrivateKey:
+		return false
+	}
+
+	rawAlg, ok := key.Algorithm()
+	if ok && rawAlg.String() != "" && rawAlg.String() != alg.String() {
+		return false
+	}
+
+	switch k := key.(type) {
+	case jwk.RSAPublicKey:
+		return isRSASigningAlg(alg)
+
+	case jwk.ECDSAPublicKey:
+		crv, ok := k.Crv()
+		if !ok {
 			return false
 		}
-		switch pk.Curve {
-		case elliptic.P256():
-			return alg == algES256
-		case elliptic.P384():
-			return alg == algES384
-		case elliptic.P521():
-			return alg == algES512
+
+		curveAlg, ok := ecCurveAlg(crv)
+		return ok && alg == curveAlg
+
+	case jwk.OKPPublicKey:
+		crv, ok := k.Crv()
+		return ok && crv == jwa.Ed25519() && (alg == jwa.EdDSA() || alg == jwa.EdDSAEd25519())
+
+	case jwk.AKPPublicKey:
+		rawAlg, ok := k.Algorithm()
+		if !ok || rawAlg.String() == "" {
+			return false
+		}
+
+		switch alg {
+		case jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87():
+			return rawAlg.String() == alg.String()
 		default:
 			return false
 		}
-	case ed25519.PublicKey:
-		return len(pk) == ed25519.PublicKeySize && alg == algEdDSA
-	case *mldsa.PublicKey:
-		if !isValidMLDSAPublicKey(pk) {
-			return false
-		}
-		switch pk.Parameters() {
-		case mldsa.MLDSA44():
-			return alg == algMLDSA44
-		case mldsa.MLDSA65():
-			return alg == algMLDSA65
-		case mldsa.MLDSA87():
-			return alg == algMLDSA87
-		default:
-			return false
-		}
+
 	default:
 		return false
 	}
 }
 
-// JWK represents a JSON Web Key.
-type JWK struct {
-	Kid string `json:"kid"`
-	Kty string `json:"kty"`
-	Use string `json:"use"`
-	Alg string `json:"alg"`
-
-	// RSA key parameters
-	N string `json:"n,omitempty"`
-	E string `json:"e,omitempty"`
-
-	// EC and OKP key parameters
-	Crv string `json:"crv,omitempty"`
-	X   string `json:"x,omitempty"`
-	Y   string `json:"y,omitempty"`
-
-	// AKP key parameters (RFC 9964)
-	Pub  string `json:"pub,omitempty"`
-	Priv string `json:"priv,omitempty"`
-}
-
-// ToVerificationKey parses a JWK into an asymmetric VerificationKey
-func (jwk JWK) ToVerificationKey() (*VerificationKey, error) {
-	if jwk.Alg != "" && !isAllowedSigningAlg(jwk.Alg) {
-		return nil, fmt.Errorf("disallowed or unsupported JWK algorithm %q", jwk.Alg)
+// validateVerificationJWK verifies that key is a well-formed asymmetric public JWK
+// suitable for JWS signature verification and normalizes curve-bound algorithms.
+func validateVerificationJWK(key jwk.Key) (jwk.Key, error) {
+	if key == nil {
+		return nil, errors.New("key is nil")
 	}
 
-	switch jwk.Kty {
-	case "RSA":
-		if jwk.Alg != "" && !isRSASigningAlg(jwk.Alg) {
-			return nil, fmt.Errorf("algorithm %q is not compatible with RSA key", jwk.Alg)
-		}
-		pk, err := jwk.ToRSAPublicKey()
-		if err != nil {
-			return nil, err
-		}
-		return &VerificationKey{
-			PublicKey: pk,
-			Alg:       jwk.Alg,
-		}, nil
-
-	case "EC":
-		pk, curveAlg, err := jwk.toECDSAPublicKey()
-		if err != nil {
-			return nil, err
-		}
-		if jwk.Alg != "" && jwk.Alg != curveAlg {
-			return nil, fmt.Errorf("algorithm %q does not match EC curve %q (expected %q)", jwk.Alg, jwk.Crv, curveAlg)
-		}
-		return &VerificationKey{
-			PublicKey: pk,
-			Alg:       curveAlg,
-		}, nil
-
-	case "OKP":
-		pk, curveAlg, err := jwk.toOKPPublicKey()
-		if err != nil {
-			return nil, err
-		}
-		if jwk.Alg != "" && jwk.Alg != curveAlg {
-			return nil, fmt.Errorf("algorithm %q does not match OKP curve %q (expected %q)", jwk.Alg, jwk.Crv, curveAlg)
-		}
-		return &VerificationKey{
-			PublicKey: pk,
-			Alg:       curveAlg,
-		}, nil
-
-	case "AKP":
-		pk, err := jwk.toAKPPublicKey()
-		if err != nil {
-			return nil, err
-		}
-		return &VerificationKey{
-			PublicKey: pk,
-			Alg:       jwk.Alg,
-		}, nil
-
-	default:
-		return nil, fmt.Errorf("unsupported key type %q", jwk.Kty)
-	}
-}
-
-// ToRSAPublicKey converts an RSA JWK to an *rsa.PublicKey
-func (jwk JWK) ToRSAPublicKey() (*rsa.PublicKey, error) {
-	if jwk.N == "" || jwk.E == "" {
-		return nil, errors.New("missing RSA modulus or exponent")
+	uk, ok := key.(jwk.UnsupportedKey)
+	if ok {
+		return nil, fmt.Errorf("unsupported key type %q: %w", uk.KeyType().String(), uk.Reason())
 	}
 
-	nBytes, err := base64.RawURLEncoding.DecodeString(jwk.N)
+	switch key.(type) {
+	case jwk.SymmetricKey:
+		return nil, errors.New("symmetric keys are not allowed in public JWKS")
+	case jwk.RSAPrivateKey, jwk.ECDSAPrivateKey, jwk.OKPPrivateKey, jwk.AKPPrivateKey:
+		return nil, errors.New("private key material is not allowed in public JWKS")
+	}
+
+	err := key.Validate()
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode modulus: %w", err)
-	}
-	n := new(big.Int).SetBytes(nBytes)
-	if n.Sign() <= 0 {
-		return nil, errors.New("invalid RSA modulus")
+		return nil, err
 	}
 
-	eBytes, err := base64.RawURLEncoding.DecodeString(jwk.E)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode exponent: %w", err)
-	}
-	e := new(big.Int).SetBytes(eBytes)
-	if !e.IsInt64() || e.Int64() < 2 || e.Int64() > math.MaxInt32 {
-		return nil, errors.New("invalid RSA exponent")
-	}
-
-	return &rsa.PublicKey{
-		N: n,
-		E: int(e.Int64()),
-	}, nil
-}
-
-func (jwk JWK) toECDSAPublicKey() (*ecdsa.PublicKey, string, error) {
 	var (
-		curve     elliptic.Curve
-		coordSize int
-		curveAlg  string
+		hasExplicitAlg bool
+		explicitAlg    jwa.SignatureAlgorithm
 	)
-
-	switch jwk.Crv {
-	case "P-256":
-		curve = elliptic.P256()
-		coordSize = 32
-		curveAlg = algES256
-	case "P-384":
-		curve = elliptic.P384()
-		coordSize = 48
-		curveAlg = algES384
-	case "P-521":
-		curve = elliptic.P521()
-		coordSize = 66
-		curveAlg = algES512
-	default:
-		return nil, "", fmt.Errorf("unsupported EC curve %q", jwk.Crv)
-	}
-
-	if jwk.X == "" || jwk.Y == "" {
-		return nil, "", errors.New("missing EC x or y coordinate")
-	}
-
-	xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to decode EC x coordinate: %w", err)
-	}
-	if len(xBytes) != coordSize {
-		return nil, "", fmt.Errorf("invalid EC x coordinate length: got %d, want %d", len(xBytes), coordSize)
-	}
-
-	yBytes, err := base64.RawURLEncoding.DecodeString(jwk.Y)
-	if err != nil {
-		return nil, "", fmt.Errorf("failed to decode EC y coordinate: %w", err)
-	}
-	if len(yBytes) != coordSize {
-		return nil, "", fmt.Errorf("invalid EC y coordinate length: got %d, want %d", len(yBytes), coordSize)
-	}
-
-	// Parse and validate that (X, Y) is a valid uncompressed point on the curve
-	uncompressed := make([]byte, 1+2*coordSize)
-	uncompressed[0] = 0x04
-	copy(uncompressed[1:1+coordSize], xBytes)
-	copy(uncompressed[1+coordSize:], yBytes)
-	pk, err := ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
-	if err != nil {
-		return nil, "", fmt.Errorf("invalid EC public key point: %w", err)
-	}
-
-	return pk, curveAlg, nil
-}
-
-func (jwk JWK) toOKPPublicKey() (ed25519.PublicKey, string, error) {
-	switch jwk.Crv {
-	case "Ed25519":
-		if jwk.X == "" {
-			return nil, "", errors.New("missing OKP x parameter")
-		}
-		if jwk.Y != "" {
-			return nil, "", errors.New("unexpected y parameter for OKP key")
+	rawAlg, ok := key.Algorithm()
+	if ok && rawAlg.String() != "" {
+		salg, ok := jwa.LookupSignatureAlgorithm(rawAlg.String())
+		if !ok || !isAllowedSigningAlg(salg) {
+			return nil, fmt.Errorf("disallowed or unsupported JWK algorithm %q", rawAlg.String())
 		}
 
-		xBytes, err := base64.RawURLEncoding.DecodeString(jwk.X)
+		hasExplicitAlg = true
+		explicitAlg = salg
+	}
+
+	switch k := key.(type) {
+	case jwk.RSAPublicKey:
+		if hasExplicitAlg && !isRSASigningAlg(explicitAlg) {
+			return nil, fmt.Errorf("algorithm %q is not compatible with RSA key", explicitAlg.String())
+		}
+
+		return key, nil
+
+	case jwk.ECDSAPublicKey:
+		crv, ok := k.Crv()
+		if !ok {
+			return nil, errors.New("missing EC crv parameter")
+		}
+
+		curveAlg, ok := ecCurveAlg(crv)
+		if !ok {
+			return nil, fmt.Errorf("unsupported EC curve %q", crv.String())
+		}
+
+		if hasExplicitAlg && explicitAlg != curveAlg {
+			return nil, fmt.Errorf("algorithm %q does not match EC curve %q (expected %q)", explicitAlg.String(), crv.String(), curveAlg.String())
+		}
+
+		if !hasExplicitAlg {
+			err = key.Set(jwk.AlgorithmKey, curveAlg)
+			if err != nil {
+				return nil, fmt.Errorf("failed to set inferred EC algorithm: %w", err)
+			}
+		}
+
+		return key, nil
+
+	case jwk.OKPPublicKey:
+		crv, ok := k.Crv()
+		if !ok {
+			return nil, errors.New("missing OKP crv parameter")
+		}
+
+		if crv != jwa.Ed25519() {
+			return nil, fmt.Errorf("unsupported OKP curve %q", crv.String())
+		}
+
+		if key.Has("y") {
+			return nil, errors.New("unexpected y parameter for OKP key")
+		}
+
+		if hasExplicitAlg && explicitAlg != jwa.EdDSA() && explicitAlg != jwa.EdDSAEd25519() {
+			return nil, fmt.Errorf("algorithm %q does not match OKP curve %q", explicitAlg.String(), crv.String())
+		}
+
+		return key, nil
+
+	case jwk.AKPPublicKey:
+		for _, forbidden := range []string{"n", "e", "crv", "x", "y", "d"} {
+			if key.Has(forbidden) {
+				return nil, fmt.Errorf("unexpected non-AKP parameter %q in AKP key", forbidden)
+			}
+		}
+
+		if !hasExplicitAlg {
+			return nil, errors.New("missing alg parameter for AKP key")
+		}
+
+		switch explicitAlg {
+		case jwa.MLDSA44(), jwa.MLDSA65(), jwa.MLDSA87():
+		default:
+			return nil, fmt.Errorf("unsupported AKP algorithm %q", explicitAlg.String())
+		}
+
+		_, err = jwk.Export[*mldsa.PublicKey](key)
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to decode OKP x parameter: %w", err)
-		}
-		if len(xBytes) != ed25519.PublicKeySize {
-			return nil, "", fmt.Errorf("invalid Ed25519 public key length: got %d, want %d", len(xBytes), ed25519.PublicKeySize)
+			return nil, fmt.Errorf("invalid %s public key: %w", explicitAlg.String(), err)
 		}
 
-		return ed25519.PublicKey(xBytes), algEdDSA, nil
+		return key, nil
+
 	default:
-		return nil, "", fmt.Errorf("unsupported OKP curve %q", jwk.Crv)
+		return nil, fmt.Errorf("unsupported key type %q", key.KeyType().String())
 	}
 }
 
-func (jwk JWK) toAKPPublicKey() (*mldsa.PublicKey, error) {
-	// RFC 9964 Section 4: "alg" and "pub" are REQUIRED for all AKP keys, and "priv" MUST NOT be present in public keys.
-	if jwk.Alg == "" {
-		return nil, errors.New("missing alg parameter for AKP key")
-	}
-	if jwk.Pub == "" {
-		return nil, errors.New("missing pub parameter for AKP key")
-	}
-	if jwk.Priv != "" {
-		return nil, errors.New("unexpected priv parameter in public AKP key")
-	}
-	if jwk.N != "" || jwk.E != "" || jwk.Crv != "" || jwk.X != "" || jwk.Y != "" {
-		return nil, errors.New("unexpected non-AKP parameters in AKP key")
-	}
-
-	var params mldsa.Parameters
-	switch jwk.Alg {
-	case algMLDSA44:
-		params = mldsa.MLDSA44()
-	case algMLDSA65:
-		params = mldsa.MLDSA65()
-	case algMLDSA87:
-		params = mldsa.MLDSA87()
-	default:
-		return nil, fmt.Errorf("unsupported AKP algorithm %q", jwk.Alg)
-	}
-
-	pubBytes, err := base64.RawURLEncoding.DecodeString(jwk.Pub)
+// parseAndFilterJWKS parses a JWKS payload and retains only valid asymmetric signature verification keys.
+func parseAndFilterJWKS(data []byte, log *slog.Logger) (jwk.Set, error) {
+	rawSet, err := jwk.Parse(data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode AKP pub parameter: %w", err)
-	}
-	if len(pubBytes) != params.PublicKeySize() {
-		return nil, fmt.Errorf("invalid %s public key length: got %d, want %d", jwk.Alg, len(pubBytes), params.PublicKeySize())
+		return nil, fmt.Errorf("failed to decode JWKS: %w", err)
 	}
 
-	pk, err := mldsa.NewPublicKey(params, pubBytes)
-	if err != nil {
-		return nil, fmt.Errorf("invalid %s public key: %w", jwk.Alg, err)
+	filtered := jwk.NewSet()
+	for i := range rawSet.Len() {
+		key, ok := rawSet.Key(i)
+		if !ok {
+			continue
+		}
+
+		kid, ok := key.KeyID()
+		if !ok || kid == "" {
+			if log != nil {
+				log.Warn("Skipping key without kid")
+			}
+			continue
+		}
+
+		uk, ok := key.(jwk.UnsupportedKey)
+		if ok {
+			if log != nil {
+				log.Warn("Skipping unsupported or invalid public key",
+					slog.String("kid", kid),
+					slog.String("kty", uk.KeyType().String()),
+					slog.Any("error", uk.Reason()),
+				)
+			}
+			continue
+		}
+
+		usage, ok := key.KeyUsage()
+		if ok && usage != "" && usage != jwk.ForSignature.String() {
+			if log != nil {
+				log.Warn("Skipping key with use not 'sig'", slog.String("kid", kid), slog.String("use", usage))
+			}
+			continue
+		}
+
+		validatedKey, err := validateVerificationJWK(key)
+		if err != nil {
+			if log != nil {
+				var algStr string
+				rawAlg, hasAlg := key.Algorithm()
+				if hasAlg {
+					algStr = rawAlg.String()
+				}
+				log.Warn("Skipping unsupported or invalid public key",
+					slog.String("kid", kid),
+					slog.String("kty", key.KeyType().String()),
+					slog.String("alg", algStr),
+					slog.Any("error", err),
+				)
+			}
+			continue
+		}
+
+		err = filtered.AddKey(validatedKey)
+		if err != nil {
+			return nil, fmt.Errorf("failed to add validated key %q: %w", kid, err)
+		}
 	}
 
-	return pk, nil
-}
+	if filtered.Len() == 0 {
+		return nil, errors.New("JWKS response contained no valid verification keys")
+	}
 
-// JWKS represents a JSON Web Key Set
-type JWKS struct {
-	Keys []JWK `json:"keys"`
+	return filtered, nil
 }

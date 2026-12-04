@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -12,14 +13,17 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
+
 	plugin "github.com/vercel-labs/traefik-oidc-auth-plugin"
 )
 
@@ -33,7 +37,7 @@ func main() {
 	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	must(err, "generate P-256 key")
 
-	edPub, edPriv, err := ed25519.GenerateKey(rand.Reader)
+	_, edPriv, err := ed25519.GenerateKey(rand.Reader)
 	must(err, "generate Ed25519 key")
 
 	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
@@ -48,41 +52,30 @@ func main() {
 	mldsa87Key, err := mldsa.GenerateKey(mldsa.MLDSA87())
 	must(err, "generate ML-DSA-87 key")
 
-	ecBytes, err := ecKey.PublicKey.Bytes()
-	must(err, "encode P-256 public key")
-
-	jwks := plugin.JWKS{
-		Keys: []plugin.JWK{
-			{
-				Kid: "kid-rs256",
-				Kty: "RSA",
-				Use: "sig",
-				Alg: "RS256",
-				N:   base64.RawURLEncoding.EncodeToString(rsaKey.N.Bytes()),
-				E:   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(rsaKey.E)).Bytes()),
-			},
-			{
-				Kid: "kid-es256",
-				Kty: "EC",
-				Use: "sig",
-				Alg: "ES256",
-				Crv: "P-256",
-				X:   base64.RawURLEncoding.EncodeToString(ecBytes[1:33]),
-				Y:   base64.RawURLEncoding.EncodeToString(ecBytes[33:65]),
-			},
-			{
-				Kid: "kid-eddsa",
-				Kty: "OKP",
-				Use: "sig",
-				Alg: "EdDSA",
-				Crv: "Ed25519",
-				X:   base64.RawURLEncoding.EncodeToString(edPub),
-			},
-			mldsaJWK("kid-mldsa44", mldsa44Key.PublicKey()),
-			mldsaJWK("kid-mldsa65", mldsa65Key.PublicKey()),
-			mldsaJWK("kid-mldsa87", mldsa87Key.PublicKey()),
-		},
+	pubSet := jwk.NewSet()
+	addPublicKey := func(kid string, alg jwa.SignatureAlgorithm, rawPriv any) {
+		privJWK, importErr := jwk.Import[jwk.Key](rawPriv)
+		must(importErr, "import "+kid)
+		pubJWK, pubErr := jwk.PublicKeyOf(privJWK)
+		must(pubErr, "publicKeyOf "+kid)
+		must(pubJWK.Set(jwk.KeyIDKey, kid), "set kid "+kid)
+		must(pubJWK.Set(jwk.KeyUsageKey, jwk.ForSignature.String()), "set use "+kid)
+		if alg.String() != "" {
+			must(pubJWK.Set(jwk.AlgorithmKey, alg), "set alg "+kid)
+		}
+		must(pubSet.AddKey(pubJWK), "addKey "+kid)
 	}
+
+	addPublicKey("kid-rs256", jwa.RS256(), rsaKey)
+	addPublicKey("kid-es256", jwa.ES256(), ecKey)
+	addPublicKey("kid-eddsa", jwa.EdDSA(), edPriv)
+	addPublicKey("kid-ed25519", jwa.EdDSAEd25519(), edPriv)
+	addPublicKey("kid-mldsa44", jwa.MLDSA44(), mldsa44Key)
+	addPublicKey("kid-mldsa65", jwa.MLDSA65(), mldsa65Key)
+	addPublicKey("kid-mldsa87", jwa.MLDSA87(), mldsa87Key)
+
+	jwksPayload, err := json.Marshal(pubSet)
+	must(err, "marshal JWKS")
 
 	var jwksHits atomic.Int32
 	jwksServer := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +85,8 @@ func main() {
 		}
 		jwksHits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
+		w.Header().Set("Cache-Control", "public, max-age=600")
+		_, _ = w.Write(jwksPayload)
 	}))
 	defer jwksServer.Close()
 
@@ -130,46 +124,39 @@ func main() {
 	now := time.Now()
 	validSub := "owner:test-team:project:web-app:environment:production"
 
-	sign := func(method jwt.SigningMethod, kid string, key any, sub string, aud string, extra string) string {
-		claims := jwt.MapClaims{
-			"iss": issuer,
-			"sub": sub,
-			"aud": aud,
-			"exp": now.Add(time.Hour).Unix(),
-			"iat": now.Unix(),
-		}
+	sign := func(alg jwa.SignatureAlgorithm, kid string, key any, sub string, aud string, extra string) string {
+		b := jwt.NewBuilder().
+			Issuer(issuer).
+			Subject(sub).
+			Audience([]string{aud}).
+			Expiration(now.Add(time.Hour)).
+			IssuedAt(now)
 		if extra != "" {
-			claims["extra"] = extra
+			b = b.Claim("extra", extra)
 		}
-		tok := jwt.NewWithClaims(method, claims)
-		tok.Header["kid"] = kid
-		s, signErr := tok.SignedString(key)
-		must(signErr, "sign "+method.Alg())
-		return s
+		tok, buildErr := b.Build()
+		must(buildErr, "build JWT "+alg.String())
+
+		hdrs := jws.NewHeaders()
+		must(hdrs.Set(jws.KeyIDKey, kid), "set kid "+kid)
+		s, signErr := jwt.Sign(tok, jwt.WithKey(alg, key, jws.WithProtectedHeaders(hdrs)))
+		must(signErr, "sign "+alg.String())
+		return string(s)
 	}
 
-	mldsa65Token := sign(plugin.SigningMethodMLDSA65, "kid-mldsa65", mldsa65Key, validSub, audience, "")
+	mldsa65Token := sign(jwa.MLDSA65(), "kid-mldsa65", mldsa65Key, validSub, audience, "")
 	parts := strings.Split(mldsa65Token, ".")
 	tamperedMLDSA65 := parts[0] + "." + parts[1] + ".A" + parts[2][1:]
 	if parts[2][0] == 'A' {
 		tamperedMLDSA65 = parts[0] + "." + parts[1] + ".B" + parts[2][1:]
 	}
 
-	largeMLDSA87 := sign(plugin.SigningMethodMLDSA87, "kid-mldsa87", mldsa87Key, validSub, audience, strings.Repeat("x", 2500))
+	largeMLDSA87 := sign(jwa.MLDSA87(), "kid-mldsa87", mldsa87Key, validSub, audience, strings.Repeat("x", 2500))
 	if len(largeMLDSA87) <= 8192 {
 		panic(fmt.Sprintf("expected large ML-DSA-87 token > 8192 bytes, got %d", len(largeMLDSA87)))
 	}
 
-	hs256Tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"iss": issuer,
-		"sub": validSub,
-		"aud": audience,
-		"exp": now.Add(time.Hour).Unix(),
-		"iat": now.Unix(),
-	})
-	hs256Tok.Header["kid"] = "kid-rs256"
-	hs256String, err := hs256Tok.SignedString(rsaKey.N.Bytes())
-	must(err, "sign HS256")
+	hs256String := sign(jwa.HS256(), "kid-rs256", rsaKey.N.Bytes(), validSub, audience, "")
 
 	cases := []struct {
 		name       string
@@ -183,22 +170,27 @@ func main() {
 		},
 		{
 			name:       "valid RS256 token",
-			authHeader: "Bearer " + sign(jwt.SigningMethodRS256, "kid-rs256", rsaKey, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.RS256(), "kid-rs256", rsaKey, validSub, audience, ""),
 			wantStatus: http.StatusOK,
 		},
 		{
 			name:       "valid ES256 token",
-			authHeader: "Bearer " + sign(jwt.SigningMethodES256, "kid-es256", ecKey, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.ES256(), "kid-es256", ecKey, validSub, audience, ""),
 			wantStatus: http.StatusOK,
 		},
 		{
 			name:       "valid EdDSA token",
-			authHeader: "Bearer " + sign(jwt.SigningMethodEdDSA, "kid-eddsa", edPriv, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.EdDSA(), "kid-eddsa", edPriv, validSub, audience, ""),
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "valid Ed25519 (RFC 9864) token",
+			authHeader: "Bearer " + sign(jwa.EdDSAEd25519(), "kid-ed25519", edPriv, validSub, audience, ""),
 			wantStatus: http.StatusOK,
 		},
 		{
 			name:       "valid ML-DSA-44 token",
-			authHeader: "Bearer " + sign(plugin.SigningMethodMLDSA44, "kid-mldsa44", mldsa44Key, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.MLDSA44(), "kid-mldsa44", mldsa44Key, validSub, audience, ""),
 			wantStatus: http.StatusOK,
 		},
 		{
@@ -223,22 +215,22 @@ func main() {
 		},
 		{
 			name:       "ML-DSA-44 wrong key",
-			authHeader: "Bearer " + sign(plugin.SigningMethodMLDSA44, "kid-mldsa44", otherMLDSA44Key, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.MLDSA44(), "kid-mldsa44", otherMLDSA44Key, validSub, audience, ""),
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "ML-DSA-44 token referencing ML-DSA-65 kid",
-			authHeader: "Bearer " + sign(plugin.SigningMethodMLDSA44, "kid-mldsa65", mldsa44Key, validSub, audience, ""),
+			authHeader: "Bearer " + sign(jwa.MLDSA44(), "kid-mldsa65", mldsa44Key, validSub, audience, ""),
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "ML-DSA-44 wrong audience",
-			authHeader: "Bearer " + sign(plugin.SigningMethodMLDSA44, "kid-mldsa44", mldsa44Key, validSub, "wrong-audience", ""),
+			authHeader: "Bearer " + sign(jwa.MLDSA44(), "kid-mldsa44", mldsa44Key, validSub, "wrong-audience", ""),
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "ML-DSA-44 wrong project in subject",
-			authHeader: "Bearer " + sign(plugin.SigningMethodMLDSA44, "kid-mldsa44", mldsa44Key, "owner:test-team:project:other:environment:production", audience, ""),
+			authHeader: "Bearer " + sign(jwa.MLDSA44(), "kid-mldsa44", mldsa44Key, "owner:test-team:project:other:environment:production", audience, ""),
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
@@ -271,41 +263,9 @@ func main() {
 		panic(fmt.Sprintf("expected 1 JWKS fetch, got %d", jwksHits.Load()))
 	}
 
-	verifyAKPValidation(mldsa44Key)
 	verifyRFC9964Vector()
 
-	fmt.Printf("PASS: %d Yaegi v2 HTTP checks + AKP/RFC 9964 checks succeeded.\n", len(cases))
-}
-
-func verifyAKPValidation(mldsa44Key *mldsa.PrivateKey) {
-	valid := mldsaJWK("kid-akp", mldsa44Key.PublicKey())
-	if _, err := valid.ToVerificationKey(); err != nil {
-		panic(fmt.Sprintf("valid AKP JWK failed: %v", err))
-	}
-
-	invalidJWKs := []struct {
-		name string
-		jwk  plugin.JWK
-	}{
-		{
-			name: "AKP missing alg",
-			jwk:  plugin.JWK{Kid: "k1", Kty: "AKP", Pub: valid.Pub},
-		},
-		{
-			name: "AKP with forbidden priv",
-			jwk:  plugin.JWK{Kid: "k1", Kty: "AKP", Alg: "ML-DSA-44", Pub: valid.Pub, Priv: base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())},
-		},
-		{
-			name: "AKP mismatched alg and pub size",
-			jwk:  plugin.JWK{Kid: "k1", Kty: "AKP", Alg: "ML-DSA-65", Pub: valid.Pub},
-		},
-	}
-
-	for _, tc := range invalidJWKs {
-		if _, err := tc.jwk.ToVerificationKey(); err == nil {
-			panic(fmt.Sprintf("expected error for %s, got nil", tc.name))
-		}
-	}
+	fmt.Printf("PASS: %d Yaegi v2 HTTP checks + RFC 9964 check succeeded.\n", len(cases))
 }
 
 func verifyRFC9964Vector() {
@@ -313,22 +273,24 @@ func verifyRFC9964Vector() {
 	sk, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, mldsa.PrivateKeySize))
 	must(err, "RFC 9964 NewPrivateKey")
 
+	pubJWK, err := jwk.Import[jwk.Key](sk.PublicKey())
+	must(err, "RFC 9964 jwk.Import")
+
+	thumbprint, err := pubJWK.Thumbprint(crypto.SHA256)
+	must(err, "RFC 9964 Thumbprint")
+	gotKid := base64.RawURLEncoding.EncodeToString(thumbprint)
+	if gotKid != "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o" {
+		panic(fmt.Sprintf("RFC 9964 thumbprint mismatch: got %q", gotKid))
+	}
+
 	const signingInput = "eyJhbGciOiJNTC1EU0EtNDQiLCJraWQiOiJUNHhsNzBTN01UNlplcTZyOVY5ZlBKR1ZuNzZ3Zm5YSjIxLWd5bzBHdTZvIn0.SXTigJlzIGEgZGFuZ2Vyb3VzIGJ1c2luZXNzLCBGcm9kbywgZ29pbmcgb3V0IHlvdXIgZG9vci4"
 	sig, err := sk.SignDeterministic([]byte(signingInput), nil)
 	must(err, "RFC 9964 SignDeterministic")
 
-	if err := plugin.SigningMethodMLDSA44.Verify(signingInput, sig, sk.PublicKey()); err != nil {
-		panic(fmt.Sprintf("RFC 9964 Verify failed under Yaegi: %v", err))
-	}
-}
-
-func mldsaJWK(kid string, pub *mldsa.PublicKey) plugin.JWK {
-	return plugin.JWK{
-		Kid: kid,
-		Kty: "AKP",
-		Use: "sig",
-		Alg: pub.Parameters().String(),
-		Pub: base64.RawURLEncoding.EncodeToString(pub.Bytes()),
+	compactJWS := signingInput + "." + base64.RawURLEncoding.EncodeToString(sig)
+	_, err = jws.Verify([]byte(compactJWS), jws.WithKey(jwa.MLDSA44(), pubJWK))
+	if err != nil {
+		panic(fmt.Sprintf("RFC 9964 jws.Verify failed under Yaegi: %v", err))
 	}
 }
 

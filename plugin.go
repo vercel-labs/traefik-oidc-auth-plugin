@@ -79,26 +79,26 @@ func newWithClient(ctx context.Context, next http.Handler, config *Config, name 
 		)
 	}
 
+	cache, err := newJWKSCache(ctx, client, log, config.JWKSEndpoint)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize JWKS cache for '%s': %w", config.JWKSEndpoint, err)
+	}
+
+	// Perform initial JWKS fetch synchronously
+	err = cache.Refresh(ctx)
+	if err != nil {
+		_ = cache.Close()
+		return nil, fmt.Errorf("failed to fetch JWKS from '%s': %w", config.JWKSEndpoint, err)
+	}
+
 	plugin := &VercelAuth{
 		next:              next,
 		name:              name,
 		log:               log,
 		config:            config,
+		jwks:              cache,
 		tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
 		invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
-	}
-
-	// Init JWKS cache
-	plugin.jwks = &jwksCache{
-		client:   client,
-		log:      log,
-		endpoint: config.JWKSEndpoint,
-	}
-
-	// Do an initial refresh
-	err = plugin.jwks.Refresh(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch JWKS from '%s': %w", config.JWKSEndpoint, err)
 	}
 
 	go plugin.startTokenCachePurger(ctx, tokenCachePurgeInterval)

@@ -10,9 +10,9 @@ import (
 
 // TestYaegiCLI executes ./test/yaegi inside the Yaegi v2 CLI with Traefik's plugin sandbox flags (-restricted -aot) when a Yaegi v2 binary is available
 func TestYaegiCLI(t *testing.T) {
+	var err error
 	yaegiBin := os.Getenv("YAEGI_BIN")
 	if yaegiBin == "" {
-		var err error
 		yaegiBin, err = exec.LookPath("yaegi")
 		if err != nil {
 			if os.Getenv("CI") != "" {
@@ -33,12 +33,16 @@ func TestYaegiCLI(t *testing.T) {
 		}
 	}
 
+	// Note: Unlike Traefik's embedded plugin host (host.LoadKind, GoList: false), the standalone `yaegi` CLI (vm.RunMain) loads packages via `go list`, which populates export-data SSA bodies for instantiated generic functions in transitive dependencies (e.g. encoding/json/v2.UnmarshalFromFunc[*any] in jwx/v4)
+	// Passing `-src encoding/json/v2` loads encoding/json/v2 from source under vm.RunMain
 	cmd := exec.CommandContext(
 		t.Context(),
 		yaegiBin,
 		"-restricted",
 		"-aot",
 		"-allow-stale-aot",
+		"-src",
+		"encoding/json/v2",
 		"./test/yaegi",
 	)
 	out, err := cmd.CombinedOutput()

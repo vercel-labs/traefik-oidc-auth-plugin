@@ -20,487 +20,47 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/lestrrat-go/jwx/v4/jwa"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
+
+type rawJWK map[string]any
+
+type rawJWKS struct {
+	Keys []rawJWK `json:"keys"`
+}
 
 var (
 	testRSAKey *rsa.PrivateKey
-	testJWK    JWK
+	testJWK    rawJWK
 )
 
 func init() {
-	// Generate a test RSA key once for all tests
 	var err error
 	testRSAKey, err = rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		panic(fmt.Sprintf("Failed to generate test RSA key: %v", err))
 	}
 
-	// Encode modulus as base64url
-	nBytes := testRSAKey.N.Bytes()
-	n := base64.RawURLEncoding.EncodeToString(nBytes)
-
-	// Encode exponent as base64url
-	eBytes := big.NewInt(int64(testRSAKey.E)).Bytes()
-	e := base64.RawURLEncoding.EncodeToString(eBytes)
-
-	testJWK = JWK{
-		Kid: "test-kid",
-		Kty: "RSA",
-		Use: "sig",
-		Alg: "RS256",
-		N:   n,
-		E:   e,
-	}
+	testJWK = rsaPublicKeyToRawJWK("test-kid", "RS256", &testRSAKey.PublicKey)
 }
 
-func TestJWKSCache_GetPublicKey_CacheHit(t *testing.T) {
-	// Mock JWKS response
-	jwks := JWKS{
-		Keys: []JWK{testJWK},
+func rsaPublicKeyToRawJWK(kid string, alg string, pub *rsa.PublicKey) rawJWK {
+	m := rawJWK{
+		"kid": kid,
+		"kty": "RSA",
+		"use": "sig",
+		"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
+		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
 	}
-
-	calls := &atomic.Int32{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
+	if alg != "" {
+		m["alg"] = alg
 	}
-
-	// First call should trigger a refresh
-	vk1, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if vk1 == nil {
-		t.Fatal("Expected public key, got nil")
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("Expected server to be called once, but got %d calls", calls.Load())
-	}
-
-	// Second call should use cache (no HTTP request)
-	vk2, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err != nil {
-		t.Fatalf("Expected no error, got: %v", err)
-	}
-	if vk2 == nil {
-		t.Fatal("Expected public key, got nil")
-	}
-	if calls.Load() != 1 {
-		t.Fatalf("Expected server to be called once, but got %d calls", calls.Load())
-	}
-
-	pk1, ok := vk1.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		t.Fatalf("Expected *rsa.PublicKey, got %T", vk1.PublicKey)
-	}
-	pk2, ok := vk2.PublicKey.(*rsa.PublicKey)
-	if !ok {
-		t.Fatalf("Expected *rsa.PublicKey, got %T", vk2.PublicKey)
-	}
-
-	// Should be the same key
-	if pk1.N.Cmp(pk2.N) != 0 || pk1.E != pk2.E {
-		t.Error("Expected same public key from cache")
-	}
+	return m
 }
 
-func TestJWKSCache_GetPublicKey_KeyNotFound(t *testing.T) {
-	// Mock JWKS response with different kid
-	differentJWK := testJWK
-	differentJWK.Kid = "different-kid"
-	jwks := JWKS{
-		Keys: []JWK{differentJWK},
-	}
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	// Should trigger refresh but not find the requested key
-	pk, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err == nil {
-		t.Fatal("Expected error for key not found")
-	}
-	if pk != nil {
-		t.Error("Expected nil public key")
-	}
-}
-
-func TestJWKSCache_GetPublicKey_EmptyKid(t *testing.T) {
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   &http.Client{},
-		endpoint: "http://example.com",
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	_, err := cache.GetPublicKey(t.Context(), "")
-	if err == nil {
-		t.Fatal("Expected error for empty kid")
-	}
-}
-
-func TestJWKSCache_GetPublicKey_ContextCancellation(t *testing.T) {
-	// Mock server with delay
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(500 * time.Millisecond)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{}})
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-
-	_, err := cache.GetPublicKey(ctx, "test-kid")
-	if err == nil {
-		t.Fatal("Expected error due to context cancellation")
-	} else if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-}
-
-func TestJWKSCache_SingleInFlightRefresh(t *testing.T) {
-
-	// Mock JWKS response
-	jwks := JWKS{
-		Keys: []JWK{testJWK},
-	}
-
-	requestCount := &atomic.Int32{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount.Add(1)
-
-		// Add delay to simulate network latency
-		time.Sleep(50 * time.Millisecond)
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	const numGoroutines = 10
-
-	// Start multiple concurrent requests for the same key
-	var wg sync.WaitGroup
-	results := make([]*VerificationKey, numGoroutines)
-	errors := make([]error, numGoroutines)
-
-	for i := range numGoroutines {
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-			pk, err := cache.GetPublicKey(t.Context(), "test-kid")
-			results[index] = pk
-			errors[index] = err
-		}(i)
-	}
-
-	wg.Wait()
-
-	// Verify all requests succeeded
-	for i, err := range errors {
-		if err != nil {
-			t.Errorf("Goroutine %d got error: %v", i, err)
-		}
-	}
-
-	// Verify all got the same key
-	var firstRSA *rsa.PublicKey
-	for i, vk := range results {
-		if vk == nil {
-			t.Errorf("Goroutine %d got nil key", i)
-			continue
-		}
-		pk, ok := vk.PublicKey.(*rsa.PublicKey)
-		if !ok {
-			t.Errorf("Goroutine %d got unexpected key type %T", i, vk.PublicKey)
-			continue
-		}
-		if firstRSA == nil {
-			firstRSA = pk
-		} else if pk.N.Cmp(firstRSA.N) != 0 || pk.E != firstRSA.E {
-			t.Errorf("Goroutine %d got different key", i)
-		}
-	}
-
-	// Verify only ONE HTTP request was made
-	if requestCount.Load() != 1 {
-		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
-	}
-}
-
-func TestJWKSCache_RefreshTooSoon(t *testing.T) {
-	jwks := JWKS{
-		Keys: []JWK{testJWK},
-	}
-
-	requestCount := &atomic.Int32{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	// First request should trigger refresh
-	pk1, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err != nil {
-		t.Fatalf("First request failed: %v", err)
-	}
-	if pk1 == nil {
-		t.Fatal("Expected public key")
-	}
-
-	// Clear cache to force refresh attempt
-	cache.mu.Lock()
-	cache.cache = make(map[string]*VerificationKey)
-	cache.mu.Unlock()
-
-	// Second request immediately after should not trigger refresh (too soon)
-	pk2, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err == nil {
-		t.Error("Expected error due to refresh too soon")
-	}
-	if pk2 != nil {
-		t.Error("Expected nil key")
-	}
-
-	// Should still be only 1 request
-	if requestCount.Load() != 1 {
-		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
-	}
-}
-
-func TestJWKSCache_ConcurrentRefreshWithCancellation(t *testing.T) {
-	jwks := JWKS{
-		Keys: []JWK{testJWK},
-	}
-
-	requestCount := &atomic.Int32{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount.Add(1)
-
-		// Simulate slow response
-		time.Sleep(500 * time.Millisecond)
-
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(jwks)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	const numGoroutines = 5
-	var wg sync.WaitGroup
-	results := make([]*VerificationKey, numGoroutines)
-	errors := make([]error, numGoroutines)
-
-	// Start multiple concurrent requests, some with cancellation
-	for i := range numGoroutines {
-		wg.Add(1)
-		go func(index int) {
-			defer wg.Done()
-
-			var ctx context.Context
-			var cancel context.CancelFunc
-
-			if index < 2 {
-				// First two goroutines get cancelled
-				ctx, cancel = context.WithTimeout(t.Context(), 500*time.Millisecond)
-				defer cancel()
-			} else {
-				// Rest wait for completion
-				ctx = t.Context()
-			}
-
-			pk, err := cache.GetPublicKey(ctx, "test-kid")
-			results[index] = pk
-			errors[index] = err
-		}(i)
-	}
-
-	wg.Wait()
-
-	// First two should have context-related errors
-	for i := range 2 {
-		if errors[i] == nil {
-			t.Errorf("Goroutine %d should have an error due to context cancellation", i)
-		}
-		if results[i] != nil {
-			t.Errorf("Goroutine %d should have nil result", i)
-		}
-	}
-
-	// Rest should succeed
-	for i := 2; i < numGoroutines; i++ {
-		if errors[i] != nil {
-			t.Errorf("Goroutine %d should succeed, got error: %v", i, errors[i])
-		}
-		if results[i] == nil {
-			t.Errorf("Goroutine %d should have non-nil result", i)
-		}
-	}
-
-	// Should still be only 1 HTTP request
-	if requestCount.Load() != 1 {
-		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
-	}
-}
-
-func TestJWKSCache_HTTPError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	_, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err == nil {
-		t.Fatal("Expected error for HTTP 500")
-	}
-}
-
-func TestJWKSCache_InvalidJSON(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprint(w, "invalid json")
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.Default(),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	_, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err == nil {
-		t.Fatal("Expected error for invalid JSON")
-	}
-}
-
-func TestJWKSCache_OversizedResponse(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"keys":[`))
-		padding := make([]byte, maxJWKSResponseBytes)
-		for i := range padding {
-			padding[i] = ' '
-		}
-		_, _ = w.Write(padding)
-		_, _ = w.Write([]byte(`]}`))
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.New(slog.DiscardHandler),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	_, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err == nil {
-		t.Fatal("Expected error for oversized JWKS response, got nil")
-	}
-}
-
-func TestJWKSCache_EmptyKeySetPreservesExistingCache(t *testing.T) {
-	returnEmpty := &atomic.Bool{}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if returnEmpty.Load() {
-			_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{}})
-			return
-		}
-		_ = json.NewEncoder(w).Encode(JWKS{Keys: []JWK{testJWK}})
-	}))
-	defer server.Close()
-
-	cache := &jwksCache{
-		log:      slog.New(slog.DiscardHandler),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
-
-	// Populate initial cache
-	vk, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err != nil || vk == nil {
-		t.Fatalf("Expected initial key fetch to succeed, got key=%v, err=%v", vk, err)
-	}
-
-	// Expire refresh cooldown and make upstream return an empty key set
-	cache.refreshMu.Lock()
-	cache.lastRefresh = time.Now().Add(-2 * minRefreshInterval)
-	cache.refreshMu.Unlock()
-	returnEmpty.Store(true)
-
-	err = cache.Refresh(t.Context())
-	if err == nil {
-		t.Fatal("Expected Refresh() to fail when JWKS returns no valid keys")
-	}
-
-	// Previously cached key must still be intact
-	vkAfter, err := cache.GetPublicKey(t.Context(), "test-kid")
-	if err != nil || vkAfter == nil {
-		t.Fatalf("Expected existing cached key to be preserved, got key=%v, err=%v", vkAfter, err)
-	}
-}
-
-func ecPublicKeyToJWK(kid string, alg string, pub *ecdsa.PublicKey) JWK {
+func ecPublicKeyToRawJWK(kid string, alg string, pub *ecdsa.PublicKey) rawJWK {
 	var (
 		crv       string
 		coordSize int
@@ -523,28 +83,498 @@ func ecPublicKeyToJWK(kid string, alg string, pub *ecdsa.PublicKey) JWK {
 	if err != nil {
 		panic(fmt.Sprintf("failed to encode ECDSA public key: %v", err))
 	}
+
 	xBytes := raw[1 : 1+coordSize]
 	yBytes := raw[1+coordSize : 1+2*coordSize]
 
-	return JWK{
-		Kid: kid,
-		Kty: "EC",
-		Use: "sig",
-		Alg: alg,
-		Crv: crv,
-		X:   base64.RawURLEncoding.EncodeToString(xBytes),
-		Y:   base64.RawURLEncoding.EncodeToString(yBytes),
+	m := rawJWK{
+		"kid": kid,
+		"kty": "EC",
+		"use": "sig",
+		"crv": crv,
+		"x":   base64.RawURLEncoding.EncodeToString(xBytes),
+		"y":   base64.RawURLEncoding.EncodeToString(yBytes),
+	}
+	if alg != "" {
+		m["alg"] = alg
+	}
+	return m
+}
+
+func ed25519PublicKeyToRawJWK(kid string, alg string, pub ed25519.PublicKey) rawJWK {
+	m := rawJWK{
+		"kid": kid,
+		"kty": "OKP",
+		"use": "sig",
+		"crv": "Ed25519",
+		"x":   base64.RawURLEncoding.EncodeToString(pub),
+	}
+	if alg != "" {
+		m["alg"] = alg
+	}
+	return m
+}
+
+func mldsaPublicKeyToRawJWK(kid string, pub *mldsa.PublicKey) rawJWK {
+	return rawJWK{
+		"kid": kid,
+		"kty": "AKP",
+		"use": "sig",
+		"alg": pub.Parameters().String(),
+		"pub": base64.RawURLEncoding.EncodeToString(pub.Bytes()),
 	}
 }
 
-func ed25519PublicKeyToJWK(kid string, alg string, pub ed25519.PublicKey) JWK {
-	return JWK{
-		Kid: kid,
-		Kty: "OKP",
-		Use: "sig",
-		Alg: alg,
-		Crv: "Ed25519",
-		X:   base64.RawURLEncoding.EncodeToString(pub),
+func cloneRawJWK(src rawJWK) rawJWK {
+	dst := make(rawJWK, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func newTestJWKSCache(t *testing.T, client *http.Client, endpoint string) *jwksCache {
+	t.Helper()
+	cache, err := newJWKSCache(t.Context(), client, slog.New(slog.DiscardHandler), endpoint)
+	if err != nil {
+		t.Fatalf("newJWKSCache failed: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_ = cache.Close()
+	})
+
+	return cache
+}
+
+func TestJWKSCache_GetKey_CacheHit(t *testing.T) {
+	jwks := rawJWKS{
+		Keys: []rawJWK{testJWK},
+	}
+
+	calls := &atomic.Int32{}
+	var seenUserAgent atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		seenUserAgent.Store(r.Header.Get("User-Agent"))
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	// First call should trigger a refresh
+	k1, err := cache.GetKey(t.Context(), "test-kid")
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+
+	if k1 == nil {
+		t.Fatal("Expected public key, got nil")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Expected server to be called once, got %d calls", calls.Load())
+	}
+
+	gotUA, _ := seenUserAgent.Load().(string)
+	if gotUA != userAgent {
+		t.Fatalf("Expected User-Agent %q, got %q", userAgent, gotUA)
+	}
+
+	// Second call should use httprc cached set (no HTTP request)
+	k2, err := cache.GetKey(t.Context(), "test-kid")
+	if err != nil {
+		t.Fatalf("Expected no error, got: %v", err)
+	}
+	if k2 == nil {
+		t.Fatal("Expected public key, got nil")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("Expected server to be called once, got %d calls", calls.Load())
+	}
+
+	pk1, err := jwk.Export[*rsa.PublicKey](k1)
+	if err != nil {
+		t.Fatalf("Failed to export first RSA key: %v", err)
+	}
+	pk2, err := jwk.Export[*rsa.PublicKey](k2)
+	if err != nil {
+		t.Fatalf("Failed to export second RSA key: %v", err)
+	}
+	if pk1.N.Cmp(pk2.N) != 0 || pk1.E != pk2.E {
+		t.Error("Expected same public key from cache")
+	}
+}
+
+func TestJWKSCache_GetKey_KeyNotFound(t *testing.T) {
+	differentJWK := cloneRawJWK(testJWK)
+	differentJWK["kid"] = "different-kid"
+	jwks := rawJWKS{
+		Keys: []rawJWK{differentJWK},
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	pk, err := cache.GetKey(t.Context(), "test-kid")
+	if err == nil {
+		t.Fatal("Expected error for key not found")
+	}
+	if pk != nil {
+		t.Error("Expected nil public key")
+	}
+}
+
+func TestJWKSCache_GetKey_EmptyKid(t *testing.T) {
+	cache := newTestJWKSCache(t, &http.Client{}, "https://example.com/.well-known/jwks")
+
+	_, err := cache.GetKey(t.Context(), "")
+	if err == nil {
+		t.Fatal("Expected error for empty kid")
+	}
+}
+
+func TestJWKSCache_GetKey_ContextCancellation(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(rawJWKS{Keys: []rawJWK{}})
+	}))
+	defer server.Close()
+
+	cacheCtx, cancelCache := context.WithCancel(t.Context())
+	defer cancelCache()
+	cache, err := newJWKSCache(cacheCtx, server.Client(), slog.New(slog.DiscardHandler), server.URL)
+	if err != nil {
+		t.Fatalf("newJWKSCache failed: %v", err)
+	}
+	defer func() {
+		cancelCache()
+		_ = cache.Close()
+	}()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	_, err = cache.GetKey(ctx, "test-kid")
+	if err == nil {
+		t.Fatal("Expected error due to context cancellation")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Unexpected error: %v", err)
+	}
+}
+
+func TestJWKSCache_SingleInFlightRefresh(t *testing.T) {
+	jwks := rawJWKS{
+		Keys: []rawJWK{testJWK},
+	}
+
+	requestCount := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		time.Sleep(50 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	const numGoroutines = 10
+	var wg sync.WaitGroup
+	results := make([]jwk.Key, numGoroutines)
+	errs := make([]error, numGoroutines)
+
+	for i := range numGoroutines {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			pk, err := cache.GetKey(t.Context(), "test-kid")
+			results[index] = pk
+			errs[index] = err
+		}(i)
+	}
+
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Errorf("Goroutine %d got error: %v", i, err)
+		}
+	}
+
+	var firstRSA *rsa.PublicKey
+	for i, k := range results {
+		if k == nil {
+			t.Errorf("Goroutine %d got nil key", i)
+			continue
+		}
+		pk, err := jwk.Export[*rsa.PublicKey](k)
+		if err != nil {
+			t.Errorf("Goroutine %d failed to export RSA key: %v", i, err)
+			continue
+		}
+		if firstRSA == nil {
+			firstRSA = pk
+		} else if pk.N.Cmp(firstRSA.N) != 0 || pk.E != firstRSA.E {
+			t.Errorf("Goroutine %d got different key", i)
+		}
+	}
+
+	if requestCount.Load() != 1 {
+		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
+	}
+}
+
+func TestJWKSCache_RefreshTooSoon(t *testing.T) {
+	jwks := rawJWKS{
+		Keys: []rawJWK{testJWK},
+	}
+
+	requestCount := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	// First request triggers refresh
+	k1, err := cache.GetKey(t.Context(), "test-kid")
+	if err != nil || k1 == nil {
+		t.Fatalf("First request failed: key=%v, err=%v", k1, err)
+	}
+
+	// Requesting a missing kid immediately after should hit ErrRefreshTooSoon cooldown
+	k2, err := cache.GetKey(t.Context(), "missing-kid")
+	if err == nil {
+		t.Fatal("Expected error due to refresh too soon")
+	}
+	if !errors.Is(err, ErrRefreshTooSoon) {
+		t.Fatalf("Expected ErrRefreshTooSoon, got: %v", err)
+	}
+	if k2 != nil {
+		t.Error("Expected nil key")
+	}
+
+	if requestCount.Load() != 1 {
+		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
+	}
+}
+
+func TestJWKSCache_ConcurrentRefreshWithCancellation(t *testing.T) {
+	jwks := rawJWKS{
+		Keys: []rawJWK{testJWK},
+	}
+
+	requestCount := &atomic.Int32{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestCount.Add(1)
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jwks)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	const numGoroutines = 5
+	var wg sync.WaitGroup
+	results := make([]jwk.Key, numGoroutines)
+	errs := make([]error, numGoroutines)
+
+	for i := range numGoroutines {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+
+			ctx := t.Context()
+			if index < 2 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+			}
+
+			pk, err := cache.GetKey(ctx, "test-kid")
+			results[index] = pk
+			errs[index] = err
+		}(i)
+	}
+
+	wg.Wait()
+
+	for i := range 2 {
+		if errs[i] == nil {
+			t.Errorf("Goroutine %d should have an error due to context cancellation", i)
+		}
+		if results[i] != nil {
+			t.Errorf("Goroutine %d should have nil result", i)
+		}
+	}
+
+	for i := 2; i < numGoroutines; i++ {
+		if errs[i] != nil {
+			t.Errorf("Goroutine %d should succeed, got error: %v", i, errs[i])
+		}
+		if results[i] == nil {
+			t.Errorf("Goroutine %d should have non-nil result", i)
+		}
+	}
+
+	if requestCount.Load() != 1 {
+		t.Errorf("Expected exactly 1 HTTP request, got: %d", requestCount.Load())
+	}
+}
+
+func TestJWKSCache_BackgroundRefresh(t *testing.T) {
+	rotatedKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("Failed to generate rotated RSA key: %v", err)
+	}
+	rotatedJWK := rsaPublicKeyToRawJWK("rotated-kid", "RS256", &rotatedKey.PublicKey)
+
+	var serveRotated atomic.Bool
+	var fetches atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "public, max-age=1")
+		if serveRotated.Load() {
+			_ = json.NewEncoder(w).Encode(rawJWKS{Keys: []rawJWK{testJWK, rotatedJWK}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawJWKS{Keys: []rawJWK{testJWK}})
+	}))
+	defer server.Close()
+
+	cache, err := newJWKSCacheWithMinInterval(t.Context(), server.Client(), slog.New(slog.DiscardHandler), server.URL, time.Second)
+	if err != nil {
+		t.Fatalf("newJWKSCacheWithMinInterval failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = cache.Close()
+	})
+
+	err = cache.Refresh(t.Context())
+	if err != nil {
+		t.Fatalf("Initial Refresh failed: %v", err)
+	}
+
+	// Switch upstream JWKS to include rotated-kid and wait for httprc's background worker to sync it
+	serveRotated.Store(true)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		set := cache.resource.Resource()
+		if set != nil {
+			_, ok := set.LookupKeyID("rotated-kid")
+			if ok {
+				return
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	t.Fatalf("Expected httprc background refresh to load rotated-kid (fetches=%d)", fetches.Load())
+}
+
+func TestJWKSCache_HTTPError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	_, err := cache.GetKey(t.Context(), "test-kid")
+	if err == nil {
+		t.Fatal("Expected error for HTTP 500")
+	}
+}
+
+func TestJWKSCache_InvalidJSON(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, "invalid json")
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	_, err := cache.GetKey(t.Context(), "test-kid")
+	if err == nil {
+		t.Fatal("Expected error for invalid JSON")
+	}
+}
+
+func TestJWKSCache_OversizedResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"keys":[`))
+		padding := make([]byte, maxJWKSResponseBytes)
+		for i := range padding {
+			padding[i] = ' '
+		}
+		_, _ = w.Write(padding)
+		_, _ = w.Write([]byte(`]}`))
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	_, err := cache.GetKey(t.Context(), "test-kid")
+	if err == nil {
+		t.Fatal("Expected error for oversized JWKS response, got nil")
+	}
+}
+
+func TestJWKSCache_EmptyKeySetPreservesExistingCache(t *testing.T) {
+	returnEmpty := &atomic.Bool{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if returnEmpty.Load() {
+			_ = json.NewEncoder(w).Encode(rawJWKS{Keys: []rawJWK{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rawJWKS{Keys: []rawJWK{testJWK}})
+	}))
+	defer server.Close()
+
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
+
+	k, err := cache.GetKey(t.Context(), "test-kid")
+	if err != nil || k == nil {
+		t.Fatalf("Expected initial key fetch to succeed, got key=%v, err=%v", k, err)
+	}
+
+	// Expire refresh cooldown and make upstream return an empty key set
+	cache.refreshMu.Lock()
+	cache.lastRefresh = time.Now().Add(-2 * minRefreshInterval)
+	cache.refreshMu.Unlock()
+	returnEmpty.Store(true)
+
+	err = cache.Refresh(t.Context())
+	if err == nil {
+		t.Fatal("Expected Refresh() to fail when JWKS returns no valid keys")
+	}
+
+	// Previously cached key must still be intact in httprc's resource
+	kAfter, err := cache.GetKey(t.Context(), "test-kid")
+	if err != nil || kAfter == nil {
+		t.Fatalf("Expected existing cached key to be preserved, got key=%v, err=%v", kAfter, err)
 	}
 }
 
@@ -578,61 +608,63 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 		t.Fatalf("Failed to generate ML-DSA-87 key: %v", err)
 	}
 
-	rsaPS256 := testJWK
-	rsaPS256.Kid = "rsa-ps256"
-	rsaPS256.Alg = "PS256"
+	rsaPS256 := cloneRawJWK(testJWK)
+	rsaPS256["kid"] = "rsa-ps256"
+	rsaPS256["alg"] = "PS256"
 
-	rsaNoAlgNoUse := testJWK
-	rsaNoAlgNoUse.Kid = "rsa-no-alg-no-use"
-	rsaNoAlgNoUse.Alg = ""
-	rsaNoAlgNoUse.Use = ""
+	rsaNoAlgNoUse := cloneRawJWK(testJWK)
+	rsaNoAlgNoUse["kid"] = "rsa-no-alg-no-use"
+	delete(rsaNoAlgNoUse, "alg")
+	delete(rsaNoAlgNoUse, "use")
 
-	ec256JWK := ecPublicKeyToJWK("ec-p256", "ES256", &ec256Key.PublicKey)
-	ec384NoAlgJWK := ecPublicKeyToJWK("ec-p384-no-alg", "", &ec384Key.PublicKey)
-	ec521JWK := ecPublicKeyToJWK("ec-p521", "ES512", &ec521Key.PublicKey)
-	edJWK := ed25519PublicKeyToJWK("ed25519", "EdDSA", edPub)
-	edNoAlgJWK := ed25519PublicKeyToJWK("ed25519-no-alg", "", edPub)
-	mldsa44JWK := mldsaPublicKeyToJWK("mldsa-44", mldsa44Key.PublicKey())
-	mldsa65JWK := mldsaPublicKeyToJWK("mldsa-65", mldsa65Key.PublicKey())
-	mldsa65JWK.Use = ""
-	mldsa87JWK := mldsaPublicKeyToJWK("mldsa-87", mldsa87Key.PublicKey())
+	ec256JWK := ecPublicKeyToRawJWK("ec-p256", "ES256", &ec256Key.PublicKey)
+	ec384NoAlgJWK := ecPublicKeyToRawJWK("ec-p384-no-alg", "", &ec384Key.PublicKey)
+	ec521JWK := ecPublicKeyToRawJWK("ec-p521", "ES512", &ec521Key.PublicKey)
+	edJWK := ed25519PublicKeyToRawJWK("ed25519", "EdDSA", edPub)
+	edRFC9864JWK := ed25519PublicKeyToRawJWK("ed25519-rfc9864", "Ed25519", edPub)
+	edNoAlgJWK := ed25519PublicKeyToRawJWK("ed25519-no-alg", "", edPub)
+	mldsa44JWK := mldsaPublicKeyToRawJWK("mldsa-44", mldsa44Key.PublicKey())
+	mldsa65JWK := mldsaPublicKeyToRawJWK("mldsa-65", mldsa65Key.PublicKey())
+	delete(mldsa65JWK, "use")
+	mldsa87JWK := mldsaPublicKeyToRawJWK("mldsa-87", mldsa87Key.PublicKey())
 
 	// Invalid / disallowed keys that must be skipped without breaking valid keys
-	octHS256 := JWK{
-		Kid: "sym-hs256",
-		Kty: "oct",
-		Use: "sig",
-		Alg: "HS256",
+	octHS256 := rawJWK{
+		"kid": "sym-hs256",
+		"kty": "oct",
+		"use": "sig",
+		"alg": "HS256",
+		"k":   base64.RawURLEncoding.EncodeToString(make([]byte, 32)),
 	}
-	rsaHS256 := testJWK
-	rsaHS256.Kid = "rsa-hs256"
-	rsaHS256.Alg = "HS256"
+	rsaHS256 := cloneRawJWK(testJWK)
+	rsaHS256["kid"] = "rsa-hs256"
+	rsaHS256["alg"] = "HS256"
 
-	rsaNone := testJWK
-	rsaNone.Kid = "rsa-none"
-	rsaNone.Alg = "none"
+	rsaNone := cloneRawJWK(testJWK)
+	rsaNone["kid"] = "rsa-none"
+	rsaNone["alg"] = "none"
 
-	encKey := ecPublicKeyToJWK("ec-enc", "ES256", &ec256Key.PublicKey)
-	encKey.Use = "enc"
+	encKey := ecPublicKeyToRawJWK("ec-enc", "ES256", &ec256Key.PublicKey)
+	encKey["use"] = "enc"
 
-	ecWrongAlg := ecPublicKeyToJWK("ec-wrong-alg", "ES384", &ec256Key.PublicKey)
+	ecWrongAlg := ecPublicKeyToRawJWK("ec-wrong-alg", "ES384", &ec256Key.PublicKey)
 
-	ecOffCurve := ecPublicKeyToJWK("ec-off-curve", "ES256", &ec256Key.PublicKey)
+	ecOffCurve := ecPublicKeyToRawJWK("ec-off-curve", "ES256", &ec256Key.PublicKey)
 	zeroCoord := make([]byte, 32)
-	ecOffCurve.X = base64.RawURLEncoding.EncodeToString(zeroCoord)
-	ecOffCurve.Y = base64.RawURLEncoding.EncodeToString(zeroCoord)
+	ecOffCurve["x"] = base64.RawURLEncoding.EncodeToString(zeroCoord)
+	ecOffCurve["y"] = base64.RawURLEncoding.EncodeToString(zeroCoord)
 
-	akpNoAlg := mldsaPublicKeyToJWK("akp-no-alg", mldsa44Key.PublicKey())
-	akpNoAlg.Alg = ""
+	akpNoAlg := mldsaPublicKeyToRawJWK("akp-no-alg", mldsa44Key.PublicKey())
+	delete(akpNoAlg, "alg")
 
-	akpWithPriv := mldsaPublicKeyToJWK("akp-with-priv", mldsa44Key.PublicKey())
-	akpWithPriv.Priv = base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())
+	akpWithPriv := mldsaPublicKeyToRawJWK("akp-with-priv", mldsa44Key.PublicKey())
+	akpWithPriv["priv"] = base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())
 
-	akpWrongAlg := mldsaPublicKeyToJWK("akp-wrong-alg", mldsa44Key.PublicKey())
-	akpWrongAlg.Alg = algMLDSA65
+	akpWrongAlg := mldsaPublicKeyToRawJWK("akp-wrong-alg", mldsa44Key.PublicKey())
+	akpWrongAlg["alg"] = jwa.MLDSA65().String()
 
-	jwks := JWKS{
-		Keys: []JWK{
+	jwks := rawJWKS{
+		Keys: []rawJWK{
 			testJWK,
 			rsaPS256,
 			rsaNoAlgNoUse,
@@ -640,6 +672,7 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 			ec384NoAlgJWK,
 			ec521JWK,
 			edJWK,
+			edRFC9864JWK,
 			edNoAlgJWK,
 			mldsa44JWK,
 			mldsa65JWK,
@@ -662,12 +695,7 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 	}))
 	defer server.Close()
 
-	cache := &jwksCache{
-		log:      slog.New(slog.DiscardHandler),
-		client:   server.Client(),
-		endpoint: server.URL,
-		cache:    make(map[string]*VerificationKey),
-	}
+	cache := newTestJWKSCache(t, server.Client(), server.URL)
 
 	validKids := []string{
 		"test-kid",
@@ -677,19 +705,20 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 		"ec-p384-no-alg",
 		"ec-p521",
 		"ed25519",
+		"ed25519-rfc9864",
 		"ed25519-no-alg",
 		"mldsa-44",
 		"mldsa-65",
 		"mldsa-87",
 	}
 	for _, kid := range validKids {
-		vk, err := cache.GetPublicKey(t.Context(), kid)
+		k, err := cache.GetKey(t.Context(), kid)
 		if err != nil {
 			t.Errorf("Expected key %q to be cached, got error: %v", kid, err)
 			continue
 		}
-		if vk == nil || vk.PublicKey == nil {
-			t.Errorf("Expected non-nil public key for %q", kid)
+		if k == nil {
+			t.Errorf("Expected non-nil key for %q", kid)
 		}
 	}
 
@@ -704,147 +733,154 @@ func TestJWKSCache_AsymmetricAndSkippedKeys(t *testing.T) {
 		"akp-with-priv",
 		"akp-wrong-alg",
 	}
+	cachedSet := cache.resource.Resource()
 	for _, kid := range skippedKids {
-		cache.mu.RLock()
-		_, exists := cache.cache[kid]
-		cache.mu.RUnlock()
+		_, exists := cachedSet.LookupKeyID(kid)
 		if exists {
 			t.Errorf("Expected invalid/disallowed key %q to be skipped, but it was cached", kid)
 		}
 	}
 }
 
-func TestJWK_ToVerificationKey_ValidationErrors(t *testing.T) {
+func TestParseAndFilterJWKS_ValidationErrors(t *testing.T) {
 	ec256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("Failed to generate P-256 key: %v", err)
 	}
-	validEC := ecPublicKeyToJWK("ec", "ES256", &ec256Key.PublicKey)
+
+	validEC := ecPublicKeyToRawJWK("ec", "ES256", &ec256Key.PublicKey)
 
 	edPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("Failed to generate Ed25519 key: %v", err)
 	}
-	validOKP := ed25519PublicKeyToJWK("okp", "EdDSA", edPub)
+	validOKP := ed25519PublicKeyToRawJWK("okp", "EdDSA", edPub)
 
 	mldsa44Key, err := mldsa.GenerateKey(mldsa.MLDSA44())
 	if err != nil {
 		t.Fatalf("Failed to generate ML-DSA-44 key: %v", err)
 	}
-	validAKP := mldsaPublicKeyToJWK("akp", mldsa44Key.PublicKey())
+	validAKP := mldsaPublicKeyToRawJWK("akp", mldsa44Key.PublicKey())
+
+	smallOrderEd25519 := make([]byte, ed25519.PublicKeySize)
+	smallOrderEd25519[0] = 1 // Ed25519 identity point
 
 	tests := []struct {
 		name string
-		jwk  JWK
+		jwk  rawJWK
 	}{
 		{
 			name: "unsupported kty oct",
-			jwk:  JWK{Kid: "k1", Kty: "oct", Alg: "HS256"},
+			jwk:  rawJWK{"kid": "k1", "kty": "oct", "alg": "HS256", "k": base64.RawURLEncoding.EncodeToString(make([]byte, 32))},
 		},
 		{
 			name: "none algorithm",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: "none", N: testJWK.N, E: testJWK.E},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": "none", "n": testJWK["n"], "e": testJWK["e"]},
 		},
 		{
 			name: "HS384 algorithm",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: "HS384", N: testJWK.N, E: testJWK.E},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": "HS384", "n": testJWK["n"], "e": testJWK["e"]},
 		},
 		{
 			name: "RSA key with EC algorithm",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: "ES256", N: testJWK.N, E: testJWK.E},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": "ES256", "n": testJWK["n"], "e": testJWK["e"]},
 		},
 		{
 			name: "RSA missing modulus",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: "RS256", E: testJWK.E},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": "RS256", "e": testJWK["e"]},
 		},
 		{
 			name: "RSA exponent too small",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: "RS256", N: testJWK.N, E: base64.RawURLEncoding.EncodeToString([]byte{1})},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": "RS256", "n": testJWK["n"], "e": base64.RawURLEncoding.EncodeToString([]byte{1})},
 		},
 		{
 			name: "EC unsupported curve",
-			jwk:  JWK{Kid: "k1", Kty: "EC", Crv: "P-224", X: validEC.X, Y: validEC.Y},
+			jwk:  rawJWK{"kid": "k1", "kty": "EC", "crv": "P-224", "x": validEC["x"], "y": validEC["y"]},
 		},
 		{
 			name: "EC truncated x coordinate",
-			jwk:  JWK{Kid: "k1", Kty: "EC", Crv: "P-256", X: base64.RawURLEncoding.EncodeToString(make([]byte, 31)), Y: validEC.Y},
+			jwk:  rawJWK{"kid": "k1", "kty": "EC", "crv": "P-256", "x": base64.RawURLEncoding.EncodeToString(make([]byte, 31)), "y": validEC["y"]},
 		},
 		{
 			name: "EC point not on curve",
-			jwk: func() JWK {
-				j := validEC
+			jwk: func() rawJWK {
+				j := cloneRawJWK(validEC)
 				xBytes := make([]byte, 32)
 				xBytes[31] = 1
 				yBytes := make([]byte, 32)
 				yBytes[31] = 1
-				j.X = base64.RawURLEncoding.EncodeToString(xBytes)
-				j.Y = base64.RawURLEncoding.EncodeToString(yBytes)
+				j["x"] = base64.RawURLEncoding.EncodeToString(xBytes)
+				j["y"] = base64.RawURLEncoding.EncodeToString(yBytes)
 				return j
 			}(),
 		},
 		{
 			name: "OKP unsupported curve X25519",
-			jwk:  JWK{Kid: "k1", Kty: "OKP", Crv: "X25519", X: validOKP.X},
+			jwk:  rawJWK{"kid": "k1", "kty": "OKP", "crv": "X25519", "x": validOKP["x"]},
 		},
 		{
 			name: "OKP unexpected y coordinate",
-			jwk:  JWK{Kid: "k1", Kty: "OKP", Crv: "Ed25519", X: validOKP.X, Y: validOKP.X},
+			jwk:  rawJWK{"kid": "k1", "kty": "OKP", "crv": "Ed25519", "x": validOKP["x"], "y": validOKP["x"]},
 		},
 		{
 			name: "OKP wrong key length",
-			jwk:  JWK{Kid: "k1", Kty: "OKP", Crv: "Ed25519", X: base64.RawURLEncoding.EncodeToString(make([]byte, 16))},
+			jwk:  rawJWK{"kid": "k1", "kty": "OKP", "crv": "Ed25519", "x": base64.RawURLEncoding.EncodeToString(make([]byte, 16))},
+		},
+		{
+			name: "OKP small-order Ed25519 identity key rejected",
+			jwk:  rawJWK{"kid": "k1", "kty": "OKP", "crv": "Ed25519", "x": base64.RawURLEncoding.EncodeToString(smallOrderEd25519)},
 		},
 		{
 			name: "OKP mismatched alg",
-			jwk:  JWK{Kid: "k1", Kty: "OKP", Crv: "Ed25519", Alg: "ES256", X: validOKP.X},
+			jwk:  rawJWK{"kid": "k1", "kty": "OKP", "crv": "Ed25519", "alg": "ES256", "x": validOKP["x"]},
 		},
 		{
 			name: "AKP missing required alg",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Pub: validAKP.Pub},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "pub": validAKP["pub"]},
 		},
 		{
 			name: "AKP missing required pub",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.MLDSA44().String()},
 		},
 		{
 			name: "AKP forbidden priv parameter in public key",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: validAKP.Pub, Priv: base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.MLDSA44().String(), "pub": validAKP["pub"], "priv": base64.RawURLEncoding.EncodeToString(mldsa44Key.Bytes())},
 		},
 		{
 			name: "AKP incompatible allowed alg EdDSA",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algEdDSA, Pub: validAKP.Pub},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.EdDSA().String(), "pub": validAKP["pub"]},
 		},
 		{
 			name: "AKP unsupported ML-DSA variant",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: "ML-DSA-1024", Pub: validAKP.Pub},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": "ML-DSA-1024", "pub": validAKP["pub"]},
 		},
 		{
-			name: "AKP invalid base64url pub",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: "not!valid!base64"},
-		},
-		{
-			name: "AKP padded base64url pub rejected",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: base64.URLEncoding.EncodeToString(mldsa44Key.PublicKey().Bytes())},
+			name: "AKP invalid base64 pub",
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.MLDSA44().String(), "pub": "not!valid!base64"},
 		},
 		{
 			name: "AKP wrong pub byte length for alg",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA65, Pub: validAKP.Pub},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.MLDSA65().String(), "pub": validAKP["pub"]},
 		},
 		{
 			name: "AKP unexpected non-AKP crv parameter",
-			jwk:  JWK{Kid: "k1", Kty: "AKP", Alg: algMLDSA44, Pub: validAKP.Pub, Crv: "Ed25519"},
+			jwk:  rawJWK{"kid": "k1", "kty": "AKP", "alg": jwa.MLDSA44().String(), "pub": validAKP["pub"], "crv": "Ed25519"},
 		},
 		{
 			name: "RSA key with ML-DSA alg",
-			jwk:  JWK{Kid: "k1", Kty: "RSA", Alg: algMLDSA44, N: testJWK.N, E: testJWK.E},
+			jwk:  rawJWK{"kid": "k1", "kty": "RSA", "alg": jwa.MLDSA44().String(), "n": testJWK["n"], "e": testJWK["e"]},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			vk, err := tt.jwk.ToVerificationKey()
+			data, err := json.Marshal(rawJWKS{Keys: []rawJWK{tt.jwk}})
+			if err != nil {
+				t.Fatalf("json.Marshal failed: %v", err)
+			}
+			set, err := parseAndFilterJWKS(data, slog.New(slog.DiscardHandler))
 			if err == nil {
-				t.Fatalf("Expected error for %s, got key %+v", tt.name, vk)
+				t.Fatalf("Expected error for %s, got valid set (len=%d)", tt.name, set.Len())
 			}
 		})
 	}

@@ -2,7 +2,6 @@ package traefik_oidc_auth_plugin
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +9,10 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/lestrrat-go/httprc/v3"
+	"github.com/lestrrat-go/httprc/v3/errsink"
+	"github.com/lestrrat-go/jwx/v4/jwk"
 )
 
 const (
@@ -26,138 +29,194 @@ const (
 var ErrRefreshTooSoon = errors.New("last refresh was too soon")
 
 type JWKSCache interface {
-	GetPublicKey(ctx context.Context, kid string) (*VerificationKey, error)
+	GetKey(ctx context.Context, kid string) (jwk.Key, error)
 	Refresh(ctx context.Context) error
 }
 
-type jwksCache struct {
-	log      *slog.Logger
-	client   *http.Client
-	endpoint string
-
-	cache       map[string]*VerificationKey
-	mu          sync.RWMutex
-	lastRefresh time.Time
-	refreshMu   sync.Mutex
-	refreshing  bool
-	refreshCh   chan struct{}
+type jwksHTTPClient struct {
+	client *http.Client
 }
 
-func (c *jwksCache) GetPublicKey(ctx context.Context, kid string) (*VerificationKey, error) {
+func (c jwksHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	req.Header.Set("User-Agent", userAgent)
+	return c.client.Do(req)
+}
+
+type refreshRound struct {
+	done chan struct{}
+	err  error
+}
+
+type jwksCache struct {
+	ctx         context.Context
+	log         *slog.Logger
+	endpoint    string
+	minInterval time.Duration
+
+	ctrl     httprc.Controller
+	resource *httprc.ResourceBase[jwk.Set]
+
+	refreshMu   sync.Mutex
+	lastRefresh time.Time
+	inFlight    *refreshRound
+}
+
+func newJWKSCache(ctx context.Context, client *http.Client, log *slog.Logger, endpoint string) (*jwksCache, error) {
+	return newJWKSCacheWithMinInterval(ctx, client, log, endpoint, minRefreshInterval)
+}
+
+func newJWKSCacheWithMinInterval(ctx context.Context, client *http.Client, log *slog.Logger, endpoint string, minInterval time.Duration) (*jwksCache, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	if minInterval <= 0 {
+		minInterval = minRefreshInterval
+	}
+
+	timeout := requestTimeout
+	if client.Timeout > 0 && client.Timeout < timeout {
+		timeout = client.Timeout
+	}
+	wrappedClient := &http.Client{
+		Transport:     client.Transport,
+		CheckRedirect: client.CheckRedirect,
+		Jar:           client.Jar,
+		Timeout:       timeout,
+	}
+
+	c := &jwksCache{
+		ctx:         ctx,
+		log:         log,
+		endpoint:    endpoint,
+		minInterval: minInterval,
+	}
+
+	rcClient := httprc.NewClient(
+		httprc.WithHTTPClient(jwksHTTPClient{client: wrappedClient}),
+		httprc.WithWorkers(1),
+		httprc.WithWhitelist(httprc.NewMapWhitelist().Add(endpoint)),
+		httprc.WithErrorSink(errsink.NewFunc(func(_ context.Context, err error) {
+			log.Warn("Background JWKS refresh failed", slog.Any("error", err))
+		})),
+	)
+
+	ctrl, err := rcClient.Start(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to start httprc controller: %w", err)
+	}
+
+	res, err := httprc.NewResource[jwk.Set](
+		endpoint,
+		httprc.TransformFunc[jwk.Set](c.transformResponse),
+		httprc.WithMinInterval(minInterval),
+	)
+	if err != nil {
+		_ = ctrl.Shutdown(time.Second)
+		return nil, fmt.Errorf("failed to create JWKS resource: %w", err)
+	}
+
+	// Defer automatic background polling until after the initial synchronous Refresh(ctx)
+	// so startup fetch errors surface directly instead of racing an async worker sync.
+	res.SetNext(time.Now().Add(minInterval))
+	err = ctrl.Add(ctx, res, httprc.WithWaitReady(false))
+	if err != nil {
+		_ = ctrl.Shutdown(time.Second)
+		return nil, fmt.Errorf("failed to register JWKS resource: %w", err)
+	}
+
+	c.ctrl = ctrl
+	c.resource = res
+	return c, nil
+}
+
+func (c *jwksCache) Close() error {
+	if c == nil || c.ctrl == nil {
+		return nil
+	}
+
+	return c.ctrl.Shutdown(time.Second)
+}
+
+func (c *jwksCache) GetKey(ctx context.Context, kid string) (jwk.Key, error) {
 	if kid == "" {
 		return nil, errors.New("kid is empty")
 	}
 
-	// Check if we have a cached value
-	c.mu.RLock()
-	pk, ok := c.cache[kid]
-	c.mu.RUnlock()
-	if ok && pk != nil {
-		return pk, nil
+	// Fast path: lock-free read of the current httprc-cached JWK Set
+	set := c.resource.Resource()
+	if set != nil {
+		key, ok := set.LookupKeyID(kid)
+		if ok {
+			return key, nil
+		}
 	}
 
-	// Try refreshing - ensure only one refresh is in flight
+	// Slow path: key ID not in cache (initial load or key rotation)
 	err := c.Refresh(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to refresh JWKS: %w", err)
 	}
 
-	// Check cache again after refresh
-	c.mu.RLock()
-	pk, ok = c.cache[kid]
-	c.mu.RUnlock()
-	if ok && pk != nil {
-		return pk, nil
+	set = c.resource.Resource()
+	if set != nil {
+		key, ok := set.LookupKeyID(kid)
+		if ok {
+			return key, nil
+		}
 	}
 
 	return nil, fmt.Errorf("key with kid %s not found after refresh", kid)
 }
 
-// Refresh the cached data, ensuring only one operation is in flight at a time
-// Multiple callers will wait for the same Refresh to complete
+// Refresh forces an immediate, single-flight JWKS refresh via httprc, subject to minInterval cooldown.
 func (c *jwksCache) Refresh(ctx context.Context) error {
 	c.refreshMu.Lock()
 
-	// If a refresh is already in progress, wait for it
-	if c.refreshing {
-		refreshCh := c.refreshCh
+	if c.inFlight != nil {
+		round := c.inFlight
 		c.refreshMu.Unlock()
 
-		// Wait for the in-flight refresh to complete or context to be cancelled
 		select {
-		case <-refreshCh:
-			return nil
+		case <-round.done:
+			return round.err
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
 
-	// Start a new refresh
-	c.refreshing = true
-	c.refreshCh = make(chan struct{})
-	refreshCh := c.refreshCh
-	c.refreshMu.Unlock()
-
-	// Perform the actual refresh
-	err := c.doRefresh(ctx)
-
-	// Mark refresh as complete and notify all waiters
-	c.refreshMu.Lock()
-	c.refreshing = false
-	close(refreshCh)
-	c.refreshMu.Unlock()
-
-	return err
-}
-
-func (c *jwksCache) doRefresh(ctx context.Context) error {
-	// If the last refresh's too recent, return
-	c.refreshMu.Lock()
-	lastRefresh := c.lastRefresh
-	c.refreshMu.Unlock()
-	if !lastRefresh.IsZero() && time.Since(lastRefresh) < minRefreshInterval {
+	if !c.lastRefresh.IsZero() && time.Since(c.lastRefresh) < c.minInterval {
+		c.refreshMu.Unlock()
 		return ErrRefreshTooSoon
 	}
 
-	// Fetch the latest keys
-	keys, err := c.fetchJWKS(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to retrieve JWKS: %w", err)
+	round := &refreshRound{
+		done: make(chan struct{}),
 	}
-
-	// Update cache with write lock
-	c.mu.Lock()
-	c.cache = keys
-	c.mu.Unlock()
-
-	c.refreshMu.Lock()
-	c.lastRefresh = time.Now()
+	c.inFlight = round
 	c.refreshMu.Unlock()
 
-	c.log.Info("Updated cached JWKS")
-	return nil
+	go func() {
+		rErr := c.ctrl.Refresh(c.ctx, c.endpoint)
+
+		c.refreshMu.Lock()
+		round.err = rErr
+		c.inFlight = nil
+		close(round.done)
+		c.refreshMu.Unlock()
+	}()
+
+	select {
+	case <-round.done:
+		return round.err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
-// fetchJWKS fetches the JWKS from the configured endpoint
-func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*VerificationKey, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, requestTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.endpoint, nil)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create request for JWKS: %w", err)
-	}
-	req.Header.Set("User-Agent", userAgent)
-
-	res, err := c.client.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch JWKS: %w", err)
-	}
-	defer res.Body.Close() //nolint:errcheck
-
-	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("JWKS endpoint returned status %d", res.StatusCode)
-	}
-
+func (c *jwksCache) transformResponse(_ context.Context, res *http.Response) (jwk.Set, error) {
 	body, err := io.ReadAll(io.LimitReader(res.Body, maxJWKSResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read JWKS response body: %w", err)
@@ -166,40 +225,15 @@ func (c *jwksCache) fetchJWKS(ctx context.Context) (map[string]*VerificationKey,
 		return nil, fmt.Errorf("JWKS response exceeds maximum size of %d bytes", maxJWKSResponseBytes)
 	}
 
-	var jwks JWKS
-	err = json.Unmarshal(body, &jwks)
+	set, err := parseAndFilterJWKS(body, c.log)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode JWKS: %w", err)
+		return nil, err
 	}
 
-	keys := make(map[string]*VerificationKey, len(jwks.Keys))
-	for _, k := range jwks.Keys {
-		if k.Kid == "" {
-			c.log.Warn("Skipping key without kid")
-			continue
-		}
-		if k.Use != "" && k.Use != "sig" {
-			c.log.Warn("Skipping key with use not 'sig'", slog.String("kid", k.Kid), slog.String("use", k.Use))
-			continue
-		}
+	c.refreshMu.Lock()
+	c.lastRefresh = time.Now()
+	c.refreshMu.Unlock()
 
-		vk, err := k.ToVerificationKey()
-		if err != nil {
-			c.log.Warn("Skipping unsupported or invalid public key",
-				slog.String("kid", k.Kid),
-				slog.String("kty", k.Kty),
-				slog.String("alg", k.Alg),
-				slog.Any("error", err),
-			)
-			continue
-		}
-
-		keys[k.Kid] = vk
-	}
-
-	if len(keys) == 0 {
-		return nil, errors.New("JWKS response contained no valid verification keys")
-	}
-
-	return keys, nil
+	c.log.Info("Updated cached JWKS")
+	return set, nil
 }

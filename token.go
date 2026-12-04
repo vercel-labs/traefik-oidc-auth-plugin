@@ -9,7 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
+	"github.com/lestrrat-go/jwx/v4/jws"
+	"github.com/lestrrat-go/jwx/v4/jwt"
 )
 
 const (
@@ -98,36 +99,55 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 		return errInvalidTokenCached
 	}
 
-	token, err := jwt.Parse(tokenString,
-		func(token *jwt.Token) (any, error) {
-			alg := token.Method.Alg()
-			if !isAllowedSigningAlg(alg) {
-				return nil, fmt.Errorf("disallowed signing algorithm %q", alg)
-			}
+	keyProvider := jws.KeyProviderFunc(func(kpCtx context.Context, sink jws.KeySink, sig *jws.Signature, _ *jws.Message) error {
+		hdrs := sig.ProtectedHeaders()
+		if hdrs == nil {
+			return errors.New("missing protected headers in token")
+		}
 
-			// Get the kid from the token header
-			kid, ok := token.Header["kid"].(string)
-			if !ok || kid == "" {
-				return nil, errors.New("missing kid in token header")
-			}
+		alg, hasAlg := hdrs.Algorithm()
+		if !hasAlg || !isAllowedSigningAlg(alg) {
+			return fmt.Errorf("disallowed signing algorithm %q", alg.String())
+		}
 
-			// Find the corresponding public key in JWKS
-			vk, err := v.jwks.GetPublicKey(ctx, kid)
-			if err != nil {
-				return nil, fmt.Errorf("failed to get public key: %w", err)
-			}
-			if !vk.AllowsAlg(alg) {
-				return nil, fmt.Errorf("token algorithm %q is not compatible with key %q", alg, kid)
-			}
+		kid, hasKid := hdrs.KeyID()
+		if !hasKid || kid == "" {
+			return errors.New("missing kid in token header")
+		}
 
-			return vk.PublicKey, nil
-		},
-		jwt.WithValidMethods(allowedSigningMethods),
+		if v.jwks == nil {
+			return errors.New("JWKS cache is not initialized")
+		}
+
+		key, err := v.jwks.GetKey(kpCtx, kid)
+		if err != nil {
+			return fmt.Errorf("failed to get public key: %w", err)
+		}
+		if !keyAllowsAlg(key, alg) {
+			return fmt.Errorf("token algorithm %q is not compatible with key %q", alg.String(), kid)
+		}
+
+		sink.Key(alg, key)
+		return nil
+	})
+
+	subjectValidator := jwt.ValidatorFunc(func(_ context.Context, tok jwt.Token) error {
+		subject, hasSubject := tok.Subject()
+		if !hasSubject || !v.config.subjectMatches(subject) {
+			return errors.New("token has invalid subject")
+		}
+		return nil
+	})
+
+	token, err := jwt.Parse([]byte(tokenString),
+		jwt.WithContext(ctx),
+		jwt.WithKeyProvider(keyProvider),
+		jwt.WithVerifyOption(jws.WithStrictECDSA(true)),
 		jwt.WithAudience(v.config.TokenAudience()),
 		jwt.WithIssuer(v.config.Issuer),
-		jwt.WithLeeway(clockSkew),
-		jwt.WithExpirationRequired(),
-		jwt.WithIssuedAt(),
+		jwt.WithAcceptableSkew(clockSkew),
+		jwt.WithRequiredClaim(jwt.ExpirationKey),
+		jwt.WithValidator(subjectValidator),
 	)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -136,28 +156,10 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 		}
 
 		return err
-	} else if !token.Valid {
-		err = errors.New("token is not valid")
-		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
-		return err
 	}
 
-	subject, err := token.Claims.GetSubject()
-	if err != nil {
-		err = fmt.Errorf("token subject claim is invalid: %w", err)
-		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
-		return err
-	}
-
-	if !v.config.subjectMatches(subject) {
-		err = errors.New("token has invalid subject")
-		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
-		return err
-	}
-
-	exp, expErr := token.Claims.GetExpirationTime()
-	if expErr == nil && exp != nil {
-		// Note: min isn't available in Yaegi
+	exp, ok := token.Expiration()
+	if ok {
 		cacheTTL := exp.Sub(now)
 		if maxValidatedTokenCacheTTL < cacheTTL {
 			cacheTTL = maxValidatedTokenCacheTTL
