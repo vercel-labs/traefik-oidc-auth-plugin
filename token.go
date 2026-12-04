@@ -14,16 +14,13 @@ import (
 )
 
 const (
-	maxValidatedTokenCacheTTL = 5 * time.Minute
-	maxInvalidTokenCacheSize  = 1000
-	maxTokenLength            = 16 << 10 // 16KB
+	maxValidatedTokenCacheTTL  = 5 * time.Minute
+	maxValidatedTokenCacheSize = 4096
+	maxInvalidTokenCacheSize   = 1000
+	maxTokenLength             = 16 << 10 // 16KB
 )
 
 var errInvalidTokenCached = errors.New("token validation failed (cached)")
-
-type tokenValidationCacheEntry struct {
-	expiresAt time.Time
-}
 
 // extractToken extracts the JWT token from the request.
 func (v *VercelAuth) extractToken(h http.Header) string {
@@ -49,18 +46,71 @@ func validatedTokenCacheKey(tokenString string) [32]byte {
 }
 
 func (v *VercelAuth) purgeExpiredValidatedTokens(now time.Time) int {
-	v.tokenCacheMu.Lock()
-	defer v.tokenCacheMu.Unlock()
+	return v.tokenCache.purgeExpired(now)
+}
 
-	var purged int
-	for tokenHash, entry := range v.tokenCache {
-		if !now.Before(entry.expiresAt) {
-			delete(v.tokenCache, tokenHash)
-			purged++
+// validateCompactJWS enforces strict RFC 7515 compact JWS syntax
+func validateCompactJWS(tokenString string) error {
+	dot1 := strings.IndexByte(tokenString, '.')
+	if dot1 <= 0 {
+		return errors.New("token is not a valid compact JWS")
+	}
+
+	rest := tokenString[dot1+1:]
+	dot2 := strings.IndexByte(rest, '.')
+	if dot2 <= 0 {
+		return errors.New("token is not a valid compact JWS")
+	}
+
+	headerSeg := tokenString[:dot1]
+	payloadSeg := rest[:dot2]
+	sigSeg := rest[dot2+1:]
+
+	if !isValidBase64URLSegment(headerSeg) || !isValidBase64URLSegment(payloadSeg) || !isValidBase64URLSegment(sigSeg) {
+		return errors.New("token contains invalid compact JWS characters or encoding")
+	}
+
+	return nil
+}
+
+func isValidBase64URLSegment(seg string) bool {
+	n := len(seg)
+	if n == 0 || n%4 == 1 {
+		return false
+	}
+
+	var lastVal byte
+	for i := range n {
+		c := seg[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			lastVal = c - 'A'
+		case c >= 'a' && c <= 'z':
+			lastVal = c - 'a' + 26
+		case c >= '0' && c <= '9':
+			lastVal = c - '0' + 52
+		case c == '-':
+			lastVal = 62
+		case c == '_':
+			lastVal = 63
+		default:
+			return false
 		}
 	}
 
-	return purged
+	// Reject non-canonical non-zero trailing bits in the final base64url quantum (RFC 4648 §3.5)
+	switch n % 4 {
+	case 2:
+		if lastVal&0x0f != 0 {
+			return false
+		}
+	case 3:
+		if lastVal&0x03 != 0 {
+			return false
+		}
+	}
+
+	return true
 }
 
 // validateToken validates the JWT token.
@@ -76,27 +126,19 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 	now := time.Now()
 
 	// Check if we already validated this token recently
-	v.tokenCacheMu.RLock()
-	entry, ok := v.tokenCache[tokenHash]
-	v.tokenCacheMu.RUnlock()
-	if ok {
-		// Return the cached result if present
-		if now.Before(entry.expiresAt) {
-			return nil
-		}
-
-		// Best-effort cleanup for stale entries
-		v.tokenCacheMu.Lock()
-		entry, ok = v.tokenCache[tokenHash]
-		if ok && !now.Before(entry.expiresAt) {
-			delete(v.tokenCache, tokenHash)
-		}
-		v.tokenCacheMu.Unlock()
+	if v.tokenCache.get(tokenHash, now) {
+		return nil
 	}
 
 	// Check if this token recently failed validation
 	if v.invalidTokenCache.get(tokenHash, now) {
 		return errInvalidTokenCached
+	}
+
+	err := validateCompactJWS(tokenString)
+	if err != nil {
+		v.invalidTokenCache.put(tokenHash, now.Add(maxValidatedTokenCacheTTL))
+		return err
 	}
 
 	keyProvider := jws.KeyProviderFunc(func(kpCtx context.Context, sink jws.KeySink, sig *jws.Signature, _ *jws.Message) error {
@@ -160,16 +202,9 @@ func (v *VercelAuth) validateToken(ctx context.Context, tokenString string) erro
 
 	exp, ok := token.Expiration()
 	if ok {
-		cacheTTL := exp.Sub(now)
-		if maxValidatedTokenCacheTTL < cacheTTL {
-			cacheTTL = maxValidatedTokenCacheTTL
-		}
+		cacheTTL := min(maxValidatedTokenCacheTTL, exp.Sub(now))
 		if cacheTTL > 0 {
-			v.tokenCacheMu.Lock()
-			v.tokenCache[tokenHash] = tokenValidationCacheEntry{
-				expiresAt: now.Add(cacheTTL),
-			}
-			v.tokenCacheMu.Unlock()
+			v.tokenCache.put(tokenHash, now.Add(cacheTTL))
 		}
 	}
 

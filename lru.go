@@ -5,42 +5,42 @@ import (
 	"time"
 )
 
-// invalidTokenCacheEntry represents a single node in the doubly-linked LRU list.
-type invalidTokenCacheEntry struct {
+// tokenCacheEntry represents a single node in the doubly-linked LRU list
+type tokenCacheEntry struct {
 	key       [32]byte
 	expiresAt time.Time
-	prev      *invalidTokenCacheEntry
-	next      *invalidTokenCacheEntry
+	prev      *tokenCacheEntry
+	next      *tokenCacheEntry
 }
 
-// invalidTokenLRU is a thread-safe, bounded LRU cache with per-entry TTL for
-// tracking tokens that recently failed validation.
+// tokenLRU is a thread-safe, bounded LRU cache with per-entry TTL for
+// caching token validation outcomes.
 //
 // Entries are stored in a hash map for O(1) lookup and linked in a doubly-linked
 // list ordered from most-recently-used (head) to least-recently-used (tail).
-type invalidTokenLRU struct {
+type tokenLRU struct {
 	mu       sync.Mutex
 	capacity int
-	entries  map[[32]byte]*invalidTokenCacheEntry
-	head     *invalidTokenCacheEntry
-	tail     *invalidTokenCacheEntry
+	entries  map[[32]byte]*tokenCacheEntry
+	head     *tokenCacheEntry
+	tail     *tokenCacheEntry
 }
 
-// newInvalidTokenLRU initializes a bounded invalid-token LRU cache with pre-allocated map capacity.
-func newInvalidTokenLRU(capacity int) invalidTokenLRU {
+// newTokenLRU initializes a bounded token LRU cache with pre-allocated map capacity.
+func newTokenLRU(capacity int) tokenLRU {
 	if capacity <= 0 {
-		capacity = maxInvalidTokenCacheSize
+		capacity = maxValidatedTokenCacheSize
 	}
-	return invalidTokenLRU{
+	return tokenLRU{
 		capacity: capacity,
-		entries:  make(map[[32]byte]*invalidTokenCacheEntry, capacity),
+		entries:  make(map[[32]byte]*tokenCacheEntry, capacity),
 	}
 }
 
 // get reports whether key is present and unexpired in the cache.
 // On a valid hit, the entry is promoted to the front (most-recently-used).
 // On an expired hit, the entry is lazily evicted from both the list and map.
-func (c *invalidTokenLRU) get(key [32]byte, now time.Time) bool {
+func (c *tokenLRU) get(key [32]byte, now time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -53,7 +53,7 @@ func (c *invalidTokenLRU) get(key [32]byte, now time.Time) bool {
 		return false
 	}
 
-	// Lazily evict expired entries so stale failures do not linger in the cache
+	// Lazily evict expired entries so stale entries do not linger in the cache
 	if !now.Before(node.expiresAt) {
 		c.removeNode(node)
 		delete(c.entries, key)
@@ -68,16 +68,16 @@ func (c *invalidTokenLRU) get(key [32]byte, now time.Time) bool {
 // put inserts or updates key with the given expiration time.
 // If the cache is at capacity, the least-recently-used entry (tail) is evicted
 // before inserting the new entry so the underlying map never grows past capacity.
-func (c *invalidTokenLRU) put(key [32]byte, expiresAt time.Time) {
+func (c *tokenLRU) put(key [32]byte, expiresAt time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	// Lazy-initialize if the struct was created as a zero value (e.g. in tests)
 	if c.capacity <= 0 {
-		c.capacity = maxInvalidTokenCacheSize
+		c.capacity = maxValidatedTokenCacheSize
 	}
 	if c.entries == nil {
-		c.entries = make(map[[32]byte]*invalidTokenCacheEntry, c.capacity)
+		c.entries = make(map[[32]byte]*tokenCacheEntry, c.capacity)
 	}
 
 	// Update existing entry's TTL and promote it to most-recently-used
@@ -96,7 +96,7 @@ func (c *invalidTokenLRU) put(key [32]byte, expiresAt time.Time) {
 	}
 
 	// Insert the new entry at the head (most-recently-used)
-	node = &invalidTokenCacheEntry{
+	node = &tokenCacheEntry{
 		key:       key,
 		expiresAt: expiresAt,
 	}
@@ -106,7 +106,7 @@ func (c *invalidTokenLRU) put(key [32]byte, expiresAt time.Time) {
 
 // purgeExpired removes all entries whose expiration time is at or before now
 // and returns the number of entries removed.
-func (c *invalidTokenLRU) purgeExpired(now time.Time) int {
+func (c *tokenLRU) purgeExpired(now time.Time) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -127,7 +127,7 @@ func (c *invalidTokenLRU) purgeExpired(now time.Time) int {
 
 // pushFront inserts node at the head (most-recently-used end) of the doubly-linked list.
 // Caller must hold c.mu.
-func (c *invalidTokenLRU) pushFront(node *invalidTokenCacheEntry) {
+func (c *tokenLRU) pushFront(node *tokenCacheEntry) {
 	node.prev = nil
 	node.next = c.head
 	if c.head != nil {
@@ -143,7 +143,7 @@ func (c *invalidTokenLRU) pushFront(node *invalidTokenCacheEntry) {
 
 // removeNode unlinks node from the doubly-linked list and clears its neighbors.
 // Caller must hold c.mu.
-func (c *invalidTokenLRU) removeNode(node *invalidTokenCacheEntry) {
+func (c *tokenLRU) removeNode(node *tokenCacheEntry) {
 	// Rewire the previous neighbor (or advance head if removing the first node)
 	if node.prev != nil {
 		node.prev.next = node.next
@@ -165,7 +165,7 @@ func (c *invalidTokenLRU) removeNode(node *invalidTokenCacheEntry) {
 
 // moveToFront relocates an existing node in the list to the head (most-recently-used).
 // Caller must hold c.mu.
-func (c *invalidTokenLRU) moveToFront(node *invalidTokenCacheEntry) {
+func (c *tokenLRU) moveToFront(node *tokenCacheEntry) {
 	if c.head == node {
 		return
 	}

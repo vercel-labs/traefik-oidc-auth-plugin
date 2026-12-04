@@ -218,7 +218,7 @@ func TestVercelAuth_ServeHTTP(t *testing.T) {
 			log:        slog.New(slog.DiscardHandler),
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -264,7 +264,7 @@ func TestVercelAuth_ServeHTTP(t *testing.T) {
 			log:        slog.New(slog.DiscardHandler),
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		req := httptest.NewRequest("GET", "/test", nil)
@@ -295,7 +295,7 @@ func TestVercelAuth_ServeHTTP(t *testing.T) {
 			log:        slog.New(slog.DiscardHandler),
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		req := httptest.NewRequest("GET", "/test", nil)
@@ -327,7 +327,7 @@ func TestVercelAuth_ServeHTTP(t *testing.T) {
 			log:        slog.New(slog.DiscardHandler),
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -369,7 +369,7 @@ func TestVercelAuth_ServeHTTP(t *testing.T) {
 			config:     config,
 			jwks:       mockJWKS,
 			next:       nextHandler,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -439,7 +439,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -471,7 +471,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -498,7 +498,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -534,7 +534,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     customConfig,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -580,7 +580,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -607,7 +607,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -637,7 +637,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 	t.Run("Key not found", func(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 			jwks:       newMockJWKSCache(),
 		}
 
@@ -671,7 +671,7 @@ func TestVercelAuth_validateToken_ExpiredToken(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       failingJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -1094,7 +1094,7 @@ func TestVercelAuth_validateToken_SubjectPatterns(t *testing.T) {
 			plugin := &VercelAuth{
 				config:     config,
 				jwks:       mockJWKS,
-				tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+				tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 			}
 
 			now := time.Now()
@@ -1162,7 +1162,7 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		tokenString := newToken(time.Hour)
@@ -1195,7 +1195,7 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		plugin := &VercelAuth{
 			config:     config,
 			jwks:       mockJWKS,
-			tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+			tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 		}
 
 		tokenString := newToken(time.Hour)
@@ -1206,11 +1206,7 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		}
 
 		tokenHash := validatedTokenCacheKey(tokenString)
-		plugin.tokenCacheMu.Lock()
-		plugin.tokenCache[tokenHash] = tokenValidationCacheEntry{
-			expiresAt: time.Now().Add(-time.Second),
-		}
-		plugin.tokenCacheMu.Unlock()
+		plugin.tokenCache.put(tokenHash, time.Now().Add(-time.Second))
 
 		mockJWKS.errorOnGet = errors.New("JWKS cache error")
 
@@ -1252,7 +1248,7 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 				plugin := &VercelAuth{
 					config:     config,
 					jwks:       mockJWKS,
-					tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+					tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 				}
 
 				tokenString := newToken(tt.tokenTTL)
@@ -1265,9 +1261,9 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 
 				after := time.Now()
 				tokenHash := validatedTokenCacheKey(tokenString)
-				plugin.tokenCacheMu.RLock()
-				entry, ok := plugin.tokenCache[tokenHash]
-				plugin.tokenCacheMu.RUnlock()
+				plugin.tokenCache.mu.Lock()
+				entry, ok := plugin.tokenCache.entries[tokenHash]
+				plugin.tokenCache.mu.Unlock()
 
 				if !ok {
 					t.Fatal("Expected token to be cached after successful validation")
@@ -1289,8 +1285,8 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		plugin := &VercelAuth{
 			config:            config,
 			jwks:              mockJWKS,
-			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
-			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+			tokenCache:        newTokenLRU(maxValidatedTokenCacheSize),
+			invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
 		}
 
 		now := time.Now()
@@ -1315,9 +1311,9 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		after := time.Now()
 
 		tokenHash := validatedTokenCacheKey(tokenString)
-		plugin.tokenCacheMu.RLock()
-		_, inValidCache := plugin.tokenCache[tokenHash]
-		plugin.tokenCacheMu.RUnlock()
+		plugin.tokenCache.mu.Lock()
+		_, inValidCache := plugin.tokenCache.entries[tokenHash]
+		plugin.tokenCache.mu.Unlock()
 		if inValidCache {
 			t.Fatal("Expected invalid token not to be stored in validated tokenCache")
 		}
@@ -1359,8 +1355,8 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		plugin := &VercelAuth{
 			config:            config,
 			jwks:              mockJWKS,
-			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
-			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+			tokenCache:        newTokenLRU(maxValidatedTokenCacheSize),
+			invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
 		}
 
 		for i := range maxInvalidTokenCacheSize {
@@ -1411,8 +1407,8 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 		plugin := &VercelAuth{
 			config:            config,
 			jwks:              mockJWKS,
-			tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
-			invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+			tokenCache:        newTokenLRU(maxValidatedTokenCacheSize),
+			invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
 		}
 
 		oversizedToken := strings.Repeat("a", maxTokenLength+1)
@@ -1434,30 +1430,175 @@ func TestVercelAuth_validateToken_Cache(t *testing.T) {
 			t.Fatalf("Expected oversized token not to be cached, got %d entries", invalidLen)
 		}
 	})
+
+	t.Run("validated token cache enforces max capacity and LRU eviction", func(t *testing.T) {
+		const testCapacity = 4
+
+		mockJWKS := newMockJWKSCache()
+		mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+		plugin := &VercelAuth{
+			config:            config,
+			jwks:              mockJWKS,
+			tokenCache:        newTokenLRU(testCapacity),
+			invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
+		}
+
+		now := time.Now()
+		tokens := make([]string, testCapacity+1)
+		for i := range tokens {
+			tok, buildErr := jwt.NewBuilder().
+				Issuer(config.Issuer).
+				Subject(config.Subject()).
+				Audience([]string{config.TokenAudience()}).
+				Expiration(now.Add(time.Hour)).
+				IssuedAt(now).
+				JwtID(fmt.Sprintf("jti-%d", i)).
+				Build()
+			if buildErr != nil {
+				t.Fatalf("Failed to build token %d: %v", i, buildErr)
+			}
+			hdrs := jws.NewHeaders()
+			if setErr := hdrs.Set(jws.KeyIDKey, keyPair.kid); setErr != nil {
+				t.Fatalf("Failed to set kid on token %d: %v", i, setErr)
+			}
+			signed, signErr := jwt.Sign(tok, jwt.WithKey(jwa.RS256(), keyPair.privateKey, jws.WithProtectedHeaders(hdrs)))
+			if signErr != nil {
+				t.Fatalf("Failed to sign token %d: %v", i, signErr)
+			}
+			tokens[i] = string(signed)
+		}
+
+		for i := range testCapacity {
+			if err := plugin.validateToken(t.Context(), tokens[i]); err != nil {
+				t.Fatalf("Expected valid token %d to pass validation, got: %v", i, err)
+			}
+		}
+
+		// Touch tokens[0] so it becomes MRU and tokens[1] becomes LRU
+		if err := plugin.validateToken(t.Context(), tokens[0]); err != nil {
+			t.Fatalf("Expected cached valid token 0 to pass validation, got: %v", err)
+		}
+
+		// Validating one more distinct valid token must evict tokens[1] without growing past capacity
+		if err := plugin.validateToken(t.Context(), tokens[testCapacity]); err != nil {
+			t.Fatalf("Expected overflow valid token to pass validation, got: %v", err)
+		}
+
+		plugin.tokenCache.mu.Lock()
+		cacheLen := len(plugin.tokenCache.entries)
+		_, hasToken0 := plugin.tokenCache.entries[validatedTokenCacheKey(tokens[0])]
+		_, hasToken1 := plugin.tokenCache.entries[validatedTokenCacheKey(tokens[1])]
+		_, hasOverflow := plugin.tokenCache.entries[validatedTokenCacheKey(tokens[testCapacity])]
+		plugin.tokenCache.mu.Unlock()
+
+		if cacheLen != testCapacity {
+			t.Fatalf("Expected validated token cache size %d, got %d", testCapacity, cacheLen)
+		}
+		if !hasToken0 {
+			t.Fatal("Expected recently accessed tokens[0] to remain in validated tokenCache")
+		}
+		if hasToken1 {
+			t.Fatal("Expected least-recently-used tokens[1] to be evicted from validated tokenCache")
+		}
+		if !hasOverflow {
+			t.Fatal("Expected newly validated token to be in validated tokenCache")
+		}
+	})
+
+	t.Run("rejects whitespace and base64 aliases of a valid token", func(t *testing.T) {
+		mockJWKS := newMockJWKSCache()
+		mockJWKS.AddKey(keyPair.kid, keyPair.publicKey)
+
+		nextHandler := &mockNextHandler{}
+		plugin := &VercelAuth{
+			next:              nextHandler,
+			name:              "test-plugin",
+			log:               slog.New(slog.DiscardHandler),
+			config:            &Config{Issuer: config.Issuer, TeamSlug: config.TeamSlug, ProjectName: config.ProjectName, Environment: config.Environment, TokenHeader: "Authorization"},
+			jwks:              mockJWKS,
+			tokenCache:        newTokenLRU(maxValidatedTokenCacheSize),
+			invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
+		}
+
+		validToken := newToken(time.Hour)
+
+		// Craft a signature variant that flips unused trailing base64url bits on a 256-byte RSA signature (342 chars, len%4 == 2)
+		parts := strings.Split(validToken, ".")
+		if len(parts[2])%4 != 2 {
+			t.Fatalf("Expected 256-byte RSA signature base64url length %% 4 == 2, got %d", len(parts[2])%4)
+		}
+		const b64urlAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+		lastIdx := strings.IndexByte(b64urlAlphabet, parts[2][len(parts[2])-1])
+		nonCanonicalSig := parts[2][:len(parts[2])-1] + string(b64urlAlphabet[lastIdx^1])
+		nonCanonicalBitAlias := parts[0] + "." + parts[1] + "." + nonCanonicalSig
+
+		aliases := []struct {
+			name       string
+			authHeader string
+		}{
+			{"extra space after Bearer", "Bearer  " + validToken},
+			{"tab after Bearer", "Bearer \t" + validToken},
+			{"trailing space", "Bearer " + validToken + " "},
+			{"trailing tab", "Bearer " + validToken + "\t"},
+			{"trailing newline", "Bearer " + validToken + "\n"},
+			{"leading space without Bearer", " " + validToken},
+			{"UTF-8 NBSP prefix", "Bearer  " + validToken},
+			{"embedded newline in signature", "Bearer " + parts[0] + "." + parts[1] + "." + parts[2][:10] + "\n" + parts[2][10:]},
+			{"padded signature", "Bearer " + validToken + "=="},
+			{"non-canonical trailing base64 bits", "Bearer " + nonCanonicalBitAlias},
+		}
+
+		for _, tc := range aliases {
+			nextHandler.called.Store(false)
+			req := httptest.NewRequest(http.MethodGet, "/test", nil)
+			req.Header.Set("Authorization", tc.authHeader)
+			w := httptest.NewRecorder()
+
+			plugin.ServeHTTP(w, req)
+
+			if w.Code != http.StatusUnauthorized {
+				t.Fatalf("%s: expected 401, got %d", tc.name, w.Code)
+			}
+			if nextHandler.called.Load() {
+				t.Fatalf("%s: next handler must not be called", tc.name)
+			}
+		}
+
+		if mockJWKS.GetCalls() != 0 {
+			t.Fatalf("Expected 0 JWKS lookups for malformed/alias tokens, got %d", mockJWKS.GetCalls())
+		}
+
+		plugin.tokenCache.mu.Lock()
+		validCacheLen := len(plugin.tokenCache.entries)
+		plugin.tokenCache.mu.Unlock()
+		if validCacheLen != 0 {
+			t.Fatalf("Expected 0 entries in validated tokenCache after alias attempts, got %d", validCacheLen)
+		}
+	})
 }
 
 func TestVercelAuth_purgeExpiredValidatedTokens(t *testing.T) {
 	now := time.Now()
 	plugin := &VercelAuth{
-		tokenCache: map[[32]byte]tokenValidationCacheEntry{
-			validatedTokenCacheKey("expired-a"): {expiresAt: now.Add(-2 * time.Minute)},
-			validatedTokenCacheKey("expired-b"): {expiresAt: now},
-			validatedTokenCacheKey("fresh"):     {expiresAt: now.Add(2 * time.Minute)},
-		},
+		tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 	}
+	plugin.tokenCache.put(validatedTokenCacheKey("expired-a"), now.Add(-2*time.Minute))
+	plugin.tokenCache.put(validatedTokenCacheKey("expired-b"), now)
+	plugin.tokenCache.put(validatedTokenCacheKey("fresh"), now.Add(2*time.Minute))
 
 	purged := plugin.purgeExpiredValidatedTokens(now)
 	if purged != 2 {
 		t.Fatalf("Expected to purge 2 entries, got %d", purged)
 	}
 
-	plugin.tokenCacheMu.RLock()
-	defer plugin.tokenCacheMu.RUnlock()
+	plugin.tokenCache.mu.Lock()
+	defer plugin.tokenCache.mu.Unlock()
 
-	if len(plugin.tokenCache) != 1 {
-		t.Fatalf("Expected 1 entry after purge, got %d", len(plugin.tokenCache))
+	if len(plugin.tokenCache.entries) != 1 {
+		t.Fatalf("Expected 1 entry after purge, got %d", len(plugin.tokenCache.entries))
 	}
-	_, ok := plugin.tokenCache[validatedTokenCacheKey("fresh")]
+	_, ok := plugin.tokenCache.entries[validatedTokenCacheKey("fresh")]
 	if !ok {
 		t.Fatal("Expected fresh entry to remain in cache")
 	}
@@ -1466,11 +1607,10 @@ func TestVercelAuth_purgeExpiredValidatedTokens(t *testing.T) {
 func TestVercelAuth_startTokenCachePurger(t *testing.T) {
 	now := time.Now()
 	plugin := &VercelAuth{
-		tokenCache: map[[32]byte]tokenValidationCacheEntry{
-			validatedTokenCacheKey("expired"): {expiresAt: now.Add(-time.Minute)},
-			validatedTokenCacheKey("fresh"):   {expiresAt: now.Add(time.Minute)},
-		},
+		tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 	}
+	plugin.tokenCache.put(validatedTokenCacheKey("expired"), now.Add(-time.Minute))
+	plugin.tokenCache.put(validatedTokenCacheKey("fresh"), now.Add(time.Minute))
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1480,10 +1620,10 @@ func TestVercelAuth_startTokenCachePurger(t *testing.T) {
 	deadline := time.Now().Add(500 * time.Millisecond)
 	purged := false
 	for time.Now().Before(deadline) {
-		plugin.tokenCacheMu.RLock()
-		_, expiredExists := plugin.tokenCache[validatedTokenCacheKey("expired")]
-		_, freshExists := plugin.tokenCache[validatedTokenCacheKey("fresh")]
-		plugin.tokenCacheMu.RUnlock()
+		plugin.tokenCache.mu.Lock()
+		_, expiredExists := plugin.tokenCache.entries[validatedTokenCacheKey("expired")]
+		_, freshExists := plugin.tokenCache.entries[validatedTokenCacheKey("fresh")]
+		plugin.tokenCache.mu.Unlock()
 
 		if !expiredExists && freshExists {
 			purged = true
@@ -1553,7 +1693,7 @@ func TestJWTValidation(t *testing.T) {
 
 	plugin := &VercelAuth{
 		config:     config,
-		tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+		tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 	}
 
 	tests := []struct {
@@ -2027,7 +2167,7 @@ func TestVercelAuth_validateToken_RejectsDisallowedAlgorithms(t *testing.T) {
 				log:        slog.New(slog.DiscardHandler),
 				config:     config,
 				jwks:       localJWKS,
-				tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+				tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 			}
 
 			req := httptest.NewRequest(http.MethodGet, "/protected", nil)
@@ -2566,7 +2706,7 @@ func TestVercelAuth_MLDSA_Middleware(t *testing.T) {
 	plugin2 := &VercelAuth{
 		config:     cfg,
 		jwks:       localJWKS,
-		tokenCache: make(map[[32]byte]tokenValidationCacheEntry),
+		tokenCache: newTokenLRU(maxValidatedTokenCacheSize),
 	}
 	headerJSON, _ := json.Marshal(map[string]string{
 		"typ": "JWT",

@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 )
 
@@ -24,9 +23,8 @@ type VercelAuth struct {
 	config *Config
 	jwks   JWKSCache
 
-	tokenCache        map[[32]byte]tokenValidationCacheEntry
-	tokenCacheMu      sync.RWMutex
-	invalidTokenCache invalidTokenLRU
+	tokenCache        tokenLRU
+	invalidTokenCache tokenLRU
 }
 
 // New creates a new VercelAuth plugin instance.
@@ -97,8 +95,8 @@ func newWithClient(ctx context.Context, next http.Handler, config *Config, name 
 		log:               log,
 		config:            config,
 		jwks:              cache,
-		tokenCache:        make(map[[32]byte]tokenValidationCacheEntry),
-		invalidTokenCache: newInvalidTokenLRU(maxInvalidTokenCacheSize),
+		tokenCache:        newTokenLRU(maxValidatedTokenCacheSize),
+		invalidTokenCache: newTokenLRU(maxInvalidTokenCacheSize),
 	}
 
 	go plugin.startTokenCachePurger(ctx, tokenCachePurgeInterval)
@@ -119,7 +117,7 @@ func (v *VercelAuth) startTokenCachePurger(ctx context.Context, interval time.Du
 		case <-ctx.Done():
 			return
 		case now := <-ticker.C:
-			v.purgeExpiredValidatedTokens(now)
+			v.tokenCache.purgeExpired(now)
 			v.invalidTokenCache.purgeExpired(now)
 		}
 	}

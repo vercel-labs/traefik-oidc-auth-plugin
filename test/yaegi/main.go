@@ -238,6 +238,11 @@ func main() {
 			authHeader: "Bearer " + hs256String,
 			wantStatus: http.StatusUnauthorized,
 		},
+		{
+			name:       "whitespace-padded valid token rejected",
+			authHeader: "Bearer  " + mldsa65Token,
+			wantStatus: http.StatusUnauthorized,
+		},
 	}
 
 	for _, tc := range cases {
